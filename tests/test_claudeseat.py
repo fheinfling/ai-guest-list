@@ -103,7 +103,7 @@ def test_signin_creates_seat_with_home_and_auth(ctx, monkeypatch):
     monkeypatch.setattr(claudeauth, "login", _fake_login(0))
     monkeypatch.setattr(claudeauth, "status", _fake_status(_status()))
     monkeypatch.setattr(claudehome, "merge_config", lambda *a, **kw: None)
-    monkeypatch.setattr(claudehome, "mirror_identity", lambda *a, **kw: None)
+
 
     rc = claudeseat.signin(ctx)
     assert rc == 0
@@ -122,7 +122,7 @@ def test_signin_stores_plan_from_subscription_type(ctx, monkeypatch):
     monkeypatch.setattr(claudeauth, "login", _fake_login(0))
     monkeypatch.setattr(claudeauth, "status", _fake_status(_status(subscription_type="pro")))
     monkeypatch.setattr(claudehome, "merge_config", lambda *a, **kw: None)
-    monkeypatch.setattr(claudehome, "mirror_identity", lambda *a, **kw: None)
+
 
     claudeseat.signin(ctx)
     seat = ctx.load_state().get_seat("claude", "a@test")
@@ -133,7 +133,7 @@ def test_signin_home_resolves_via_ctx_claude_home(ctx, monkeypatch):
     monkeypatch.setattr(claudeauth, "login", _fake_login(0))
     monkeypatch.setattr(claudeauth, "status", _fake_status(_status()))
     monkeypatch.setattr(claudehome, "merge_config", lambda *a, **kw: None)
-    monkeypatch.setattr(claudehome, "mirror_identity", lambda *a, **kw: None)
+
 
     claudeseat.signin(ctx)
     resolved = ctx.claude_home("a@test")
@@ -189,7 +189,7 @@ def test_refresh_auth_status_updates_seat_auth_dict(ctx, monkeypatch):
     monkeypatch.setattr(claudeauth, "login", _fake_login(0))
     monkeypatch.setattr(claudeauth, "status", _fake_status(_status()))
     monkeypatch.setattr(claudehome, "merge_config", lambda *a, **kw: None)
-    monkeypatch.setattr(claudehome, "mirror_identity", lambda *a, **kw: None)
+
     claudeseat.signin(ctx)
 
     # Update status to report pro plan.
@@ -217,7 +217,7 @@ def test_rehome_points_seat_at_new_id_and_retires_old(ctx, monkeypatch):
     monkeypatch.setattr(claudeauth, "login", _fake_login(0))
     monkeypatch.setattr(claudeauth, "status", _fake_status(_status()))
     monkeypatch.setattr(claudehome, "merge_config", lambda *a, **kw: None)
-    monkeypatch.setattr(claudehome, "mirror_identity", lambda *a, **kw: None)
+
     claudeseat.signin(ctx)
 
     state = ctx.load_state()
@@ -326,7 +326,7 @@ def test_claude_home_uses_random_id_for_new_seat(ctx, monkeypatch):
     monkeypatch.setattr(claudeauth, "login", _fake_login(0))
     monkeypatch.setattr(claudeauth, "status", _fake_status(_status()))
     monkeypatch.setattr(claudehome, "merge_config", lambda *a, **kw: None)
-    monkeypatch.setattr(claudehome, "mirror_identity", lambda *a, **kw: None)
+
     claudeseat.signin(ctx)
 
     seat = ctx.load_state().get_seat("claude", "a@test")
@@ -339,7 +339,7 @@ def test_claude_home_cache_invalidated_after_state_change(ctx, monkeypatch):
     monkeypatch.setattr(claudeauth, "login", _fake_login(0))
     monkeypatch.setattr(claudeauth, "status", _fake_status(_status()))
     monkeypatch.setattr(claudehome, "merge_config", lambda *a, **kw: None)
-    monkeypatch.setattr(claudehome, "mirror_identity", lambda *a, **kw: None)
+
     claudeseat.signin(ctx)
 
     first = ctx.claude_home("a@test")
@@ -353,3 +353,20 @@ def test_claude_home_cache_invalidated_after_state_change(ctx, monkeypatch):
     second = ctx.claude_home("a@test")
     assert second.name == new_id
     assert second != first
+
+
+def test_removing_a_seat_in_use_keeps_its_folder_until_the_session_exits(ctx, monkeypatch):
+    from acctsw import session
+    home = _signed_in(ctx, monkeypatch)
+    alive = {77}
+    monkeypatch.setattr(session, "active_sessions",
+                        lambda data_dir, tool, **kw: [{"email": "a@test", "pid": 77}]
+                        if tool == "claude" and alive else [])
+    monkeypatch.setattr(session, "_alive", lambda pid: pid in alive)
+    with ctx.locked():
+        assert accounts.remove(ctx, ctx.load_state(), "claude", "a@test")
+    assert (ctx.data_dir / "clh" / home).is_dir()
+    alive.clear()
+    state = ctx.load_state()
+    assert claudeseat.gc_retired(ctx, state) == 1
+    assert not (ctx.data_dir / "clh" / home).exists() and _item(ctx, home) is None

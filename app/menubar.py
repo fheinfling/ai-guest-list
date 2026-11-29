@@ -10,6 +10,7 @@ Run (dev):  bash scripts/run-app.sh
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -1366,6 +1367,22 @@ if objc is not None and not (__name__ == "__main__" and "--check-app" in sys.arg
             NSUserNotificationCenter.defaultUserNotificationCenter().deliverNotification_(n)
 
 
+def _migrate_claude_in_background(ctx) -> None:
+    """Once per install: drop the Claude token copies older versions kept (claude auth status runs
+    per seat, so never on the main thread)."""
+    import threading
+    from acctsw import claudemigrate
+
+    def work():
+        try:
+            claudemigrate.run(ctx)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Claude migration failed (%s)", type(exc).__name__)
+
+    if not claudemigrate.done(ctx):
+        threading.Thread(target=work, name="claude-migrate", daemon=True).start()
+
+
 def main() -> int:
     shed_seat_env(os.environ)
     if objc is None:
@@ -1407,6 +1424,7 @@ def main() -> int:
     hydrate_path()
     ctx = Context.default()
     ctx.ensure_dirs()
+    _migrate_claude_in_background(ctx)
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)  # menubar only, no dock icon
     delegate = AGLDelegate.alloc().initWithContext_(ctx)

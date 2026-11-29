@@ -151,15 +151,6 @@ def test_add_without_live_creds_errors(ctx):
         acct.add(ctx, state, "codex")
 
 
-def test_add_claude_uses_supplied_email(ctx):
-    # Claude blob carries no email → identity must be supplied (M6/CLI passes it via the profile)
-    ctx.cred["claude"].set_live(make_claude_blob())
-    state = ctx.load_state()
-    seat = acct.add(ctx, state, "claude", email="c@x.com")
-    assert seat["email"] == "c@x.com"
-    assert state.active("claude") == "c@x.com"
-
-
 def test_switch_syncs_back_then_installs(ctx):
     # add two codex seats
     _add_codex(ctx, "a@x.com")
@@ -247,24 +238,6 @@ def test_reconcile_codex_ignores_unknown_identity(ctx):
     ctx.cred["codex"].set_live(make_codex_blob("stranger@x.com"))  # not a seat
     assert acct.reconcile_codex(ctx, state) is None
     assert ctx.load_state().active("codex") == "a@x.com"          # unchanged
-
-
-def test_reconcile_claude_is_now_a_noop(ctx, monkeypatch):
-    """reconcile_claude is stubbed in step 4: Claude seats use per-home credential items.
-    It always returns None regardless of the live Keychain bytes."""
-    ctx.cred["claude"].set_live(make_claude_blob("max"))
-    acct.add(ctx, ctx.load_state(), "claude", email="a@x.com")
-    ctx.cred["claude"].set_live(make_claude_blob("pro"))
-    state = ctx.load_state()
-    state.upsert_seat("claude", "b@x.com")
-    ctx.snapshot_set("claude", "b@x.com", make_claude_blob("max"))
-    state.save()
-    monkeypatch.setattr(acct.identity, "claude_profile_email", lambda *_args, **_kwargs: "b@x.com")
-
-    assert acct.reconcile_claude(ctx, state) is None
-    # active is unchanged (reconcile_claude no longer switches)
-    loaded = ctx.load_state()
-    assert loaded.active("claude") == "a@x.com"
 
 
 def test_forbidden_non_active_seat_needs_login_but_401_does_not(ctx):
@@ -355,9 +328,17 @@ def test_parked_claude_seat_keeps_its_last_reading_as_approximate(ctx):
     visible as a last known value instead of being hidden as unknown. Codex keeps its rule."""
     from datetime import timedelta
     from acctsw.util import iso, now
-    for tool, blob in (("claude", make_claude_blob()), ("codex", make_codex_blob("codex@x.com"))):
-        ctx.cred[tool].set_live(blob)
-        acct.add(ctx, ctx.load_state(), tool, email=f"{tool}@x.com")
+    from acctsw.claudehome import new_home_id
+    ctx.cred["codex"].set_live(make_codex_blob("codex@x.com"))
+    acct.add(ctx, ctx.load_state(), "codex", email="codex@x.com")
+    state = ctx.load_state()
+    seat = state.upsert_seat("claude", "claude@x.com")
+    if not seat.get("home"):
+        seat["home"] = new_home_id()
+    seat.setdefault("auth", {"logged_in": True, "email": "claude@x.com",
+                             "checked_at": "2026-01-01T00:00:00Z"})
+    state.set_active("claude", "claude@x.com")
+    state.save()
     state = ctx.load_state()
     old = iso(now() - timedelta(hours=3))
     for tool in ("claude", "codex"):

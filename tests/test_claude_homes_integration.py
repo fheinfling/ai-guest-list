@@ -7,16 +7,23 @@ from acctsw.util import iso, now, parse_iso
 
 import pytest
 
-from acctsw import accounts, identity, launcher as L, usage
+from acctsw import accounts, launcher as L
 from acctsw.switch import switch
-from tests.conftest import make_claude_blob, strip_settings_arg, write_claude_recording
+from tests.conftest import strip_settings_arg, write_claude_recording
 from tests.test_usage import claude_ok_body
 
 
 def setup(ctx):
-    for email, token in [("b@test", "b"), ("a@test", "a")]:
-        ctx.cred["claude"].set_live(make_claude_blob().replace('"x"', json.dumps(token)))
-        accounts.add(ctx, ctx.load_state(), "claude", email=email)
+    from acctsw.claudehome import new_home_id
+    for email in ["b@test", "a@test"]:
+        state = ctx.load_state()
+        seat = state.upsert_seat("claude", email)
+        if not seat.get("home"):
+            seat["home"] = new_home_id()
+        seat.setdefault("auth", {"logged_in": True, "email": email,
+                                 "checked_at": "2026-01-01T00:00:00Z"})
+        state.set_active("claude", email)
+        state.save()
 
 
 def test_launch_uses_private_config_and_never_writes_stock_item(ctx, monkeypatch):
@@ -44,51 +51,6 @@ def test_launch_uses_private_config_and_never_writes_stock_item(ctx, monkeypatch
     assert os.environ["CLAUDE_CONFIG_DIR"] == "/supervisor/custom"
 
 
-def test_two_concurrent_supervisors_and_hop_preserve_each_others_items_and_resume(ctx, monkeypatch):
-    setup(ctx)
-    from acctsw import claudehome
-    original_a = ctx.claude_cred("a@test").get_live()
-    original_b = ctx.claude_cred("b@test").get_live()
-    stock = ctx.cred["claude"].get_live()
-    launches = []
-    messages = []
-    monkeypatch.setattr(identity, "claude_live_identity", lambda c, *, email=None:
-                        identity.ClaudeLiveIdentity((c.claude_cred(email) if email else c.cred["claude"]).get_live(), email))
-    transcript = ctx._claude_real / "projects" / "project" / "ours.jsonl"
-    def spawn(argv, output, on_tick=None, *, env=None):
-        launches.append((argv, env["CLAUDE_CONFIG_DIR"]))
-        if len(launches) == 1:
-            # A remains alive while a second supervisor cold-starts B.
-            with ctx.locked():
-                state = ctx.load_state()
-                switch(ctx, state, "claude", "b@test", sync=False, mirror=False)
-            def sibling(argv, output, on_tick=None, *, env=None):
-                assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
-                assert ctx.claude_cred("a@test").get_live() == original_a
-                return 0
-            assert L.run(ctx, "claude", [], spawn=sibling) == 0
-            assert ctx.claude_cred("a@test").get_live() == original_a
-            ctx.claude_cred("a@test").set_live(original_a.replace('"a"', '"a-rotated"'))
-            assert ctx.claude_cred("b@test").get_live() == original_b
-            transcript.parent.mkdir(parents=True, exist_ok=True)
-            transcript.write_text(json.dumps({"sessionId": "ours", "cwd": os.getcwd()}) + "\n")
-            write_claude_recording(ctx, "a@test")
-            assert output(b"5-hour limit reached\n"), (messages, ctx.load_state().accounts("claude"))
-            return 1
-        assert argv[-3:-1] == ["--resume", "ours"]
-        assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
-        return 0
-    def get(url, headers, timeout):
-        return 200, claude_ok_body(five=100 if headers["Authorization"] == "Bearer a-rotated" else 10,
-                                   five_reset=iso(now() + timedelta(hours=1)))
-    assert L.run(ctx, "claude", ["--model", "opus", "--session-id", "ours"], spawn=spawn, get=get, notify=messages.append) == 0
-    assert len(launches) == 2
-    assert launches[0][1] == str(ctx.claude_home("a@test"))
-    assert launches[1][1] == str(ctx.claude_home("b@test"))
-    assert ctx.snapshot_get("claude", "a@test") == original_a.replace('"a"', '"a-rotated"')
-    assert ctx.claude_cred("b@test").get_live() == original_b
-    assert ctx.cred["claude"].get_live() == stock
-
 
 def test_transcripts_use_shared_projects_even_with_inherited_private_env(ctx, monkeypatch):
     shared = ctx._claude_real / "projects" / "project" / "id.jsonl"
@@ -97,64 +59,6 @@ def test_transcripts_use_shared_projects_even_with_inherited_private_env(ctx, mo
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(ctx.data_dir / "other-private-home"))
     assert shared in L._claude_transcripts(ctx)
 
-
-def test_manual_stock_switch_never_changes_running_seat_item(ctx):
-    setup(ctx)
-    from acctsw import claudehome
-    before = ctx.claude_cred("a@test").get_live()
-    rotated = before.replace('"a"', '"new-a"')
-    ctx.claude_cred("a@test").set_live(rotated)
-    state = ctx.load_state()
-    switch(ctx, state, "claude", "b@test", sync=False, manual=True)
-    assert ctx.claude_cred("a@test").get_live() == rotated
-    assert ctx.cred["claude"].get_live() == ctx.claude_cred("b@test").get_live()
-    answer = identity.ClaudeLiveIdentity(ctx.cred["claude"].get_live(), "b@test")
-    assert accounts.reconcile_claude(ctx, state, live_identity=answer) is None
-    assert ctx.claude_cred("a@test").get_live() == rotated
-
-
-def test_foreign_login_inside_child_is_retained_but_never_misattributed(ctx, monkeypatch):
-    setup(ctx)
-    before = ctx.snapshot_get("claude", "a@test")
-    messages = []
-    def spawn(argv, output, on_tick=None, *, env=None):
-        home = Path(env["CLAUDE_CONFIG_DIR"])
-        config = json.loads((home / ".claude.json").read_text())
-        config["oauthAccount"] = {"emailAddress": "y@test"}
-        (home / ".claude.json").write_text(json.dumps(config))
-        ctx.claude_cred("a@test").set_live("fresh foreign login")
-        return 0
-    monkeypatch.setattr(identity, "claude_live_identity", lambda c, *, email=None:
-                        identity.ClaudeLiveIdentity((c.claude_cred(email) if email else c.cred["claude"]).get_live(),
-                            "y@test" if email and c.claude_cred(email).get_live() == "fresh foreign login" else email))
-    assert L.run(ctx, "claude", [], spawn=spawn, notify=messages.append) == 0
-    assert ctx.snapshot_get("claude", "a@test") == before
-    assert ctx.claude_cred("a@test").get_live() == "fresh foreign login"
-    assert ctx.snapshot_get("claude", "y@test") is None
-    assert sum("could not be identified as a@test" in m for m in messages) == 1
-
-
-def test_cold_start_and_hop_never_install_b_into_stock_item(ctx, monkeypatch):
-    """Behavioral regression using only the old public API, runnable against pristine main."""
-    setup(ctx)
-    stock = ctx.cred["claude"].get_live()
-    writes = []
-    monkeypatch.setattr(ctx.cred["claude"], "set_live", lambda blob: writes.append(blob))
-    monkeypatch.setattr(identity, "claude_live_identity", lambda c, **kw:
-                        identity.ClaudeLiveIdentity(stock, "a@test"))
-    calls = []
-    def spawn(argv, output, on_tick=None, *, env=None):
-        calls.append(argv)
-        if len(calls) == 1:
-            write_claude_recording(ctx, "a@test")
-            assert output(b"5-hour limit reached\n")
-            return 1
-        return 0
-    get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
-    assert L.run(ctx, "claude", [], spawn=spawn, get=get) == 0
-    assert len(calls) == 2
-    assert not writes
-    assert ctx.cred["claude"].get_live() == stock
 
 
 def test_launcher_migrates_active_snapshot_before_first_spawn(ctx):
@@ -243,27 +147,14 @@ def test_postexit_hop_resolves_continue_session_and_saves_settings(ctx):
     assert json.loads((ctx._claude_real / ".claude.json").read_text())["mcpServers"] == {"added": {"command": "run"}}
 
 
-def test_exception_after_child_rotation_still_syncs_its_own_home(ctx, monkeypatch):
-    setup(ctx)
-    monkeypatch.setattr(identity, "claude_live_identity", lambda c, *, email=None:
-                        identity.ClaudeLiveIdentity((c.claude_cred(email) if email else c.cred["claude"]).get_live(), email))
-    def spawn(argv, output, on_tick=None, *, env=None):
-        ctx.claude_cred("a@test").set_live("last rotation")
-        state = ctx.load_state()
-        state.set_active("claude", "b@test")
-        state.save()
-        raise RuntimeError("fake PTY failure")
-    with pytest.raises(RuntimeError, match="fake PTY"):
-        L.run(ctx, "claude", [], spawn=spawn, get=lambda *a: (0, ""))
-    assert ctx.snapshot_get("claude", "a@test") == "last rotation"
-    assert ctx.snapshot_get("claude", "b@test") != "last rotation"
-
 
 @pytest.mark.parametrize("busy", [False, True])
 def test_launcher_only_promotes_when_no_claude_session_is_alive(ctx, monkeypatch, busy):
     setup(ctx)
     home = ctx.claude_home("a@test")
     real = ctx._claude_real
+    real.mkdir(parents=True, exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True)
     (real / "settings.json").write_text('{"stock": true}')
     (home / "settings.json").write_text('{"seat": true}')
     monkeypatch.setattr(L, "active_session", lambda data, tool, **kw:
@@ -273,30 +164,6 @@ def test_launcher_only_promotes_when_no_claude_session_is_alive(ctx, monkeypatch
         return 0
     assert L.run(ctx, "claude", [], spawn=spawn, get=lambda *a: (0, "")) == 0
 
-
-def test_idle_app_handoff_uses_home_tokens_even_when_stock_and_snapshot_are_stale(ctx, monkeypatch):
-    from acctsw import bridge
-    from tests.test_auto_handoff import seed, probe
-    summary = seed(ctx, "claude", spare_count=1)
-    active, landing = "seat0@test.example", "seat1@test.example"
-    rotated = ctx.claude_cred(active).get_live().replace('"x0"', '"rotated"')
-    ctx.claude_cred(active).set_live(rotated)
-    state = ctx.load_state()
-    usage.store_fetch(state, "claude", active, usage.Usage(
-        ok=True, fetched_at=iso(now()), windows={"5h": usage.Window(
-            used_pct=100, resets_at=iso(now() + timedelta(hours=1)))}), blob=rotated)
-    state.save()
-    ctx.cred["claude"].set_live("unrelated stock login")
-    monkeypatch.setattr(identity, "claude_live_identity", lambda c, *, email=None:
-                        identity.ClaudeLiveIdentity((c.claude_cred(email) if email else c.cred["claude"]).get_live(), email))
-    probe(monkeypatch)
-    stock_get = ctx.cred["claude"].get_live
-    monkeypatch.setattr(ctx.cred["claude"], "get_live", lambda:
-                        pytest.fail("home-based idle handoff must not read stock credentials"))
-    result = bridge._auto_switch_after_usage(ctx, summary)
-    assert result["to"] == landing
-    assert ctx.claude_cred(active).get_live() == rotated
-    assert stock_get() == ctx.claude_cred(landing).get_live()
 
 
 def test_transcript_discovery_ignores_private_supervisor_environment(tmp_path, monkeypatch):
@@ -354,7 +221,6 @@ def test_seat_selected_during_command_build_is_prepared_before_spawn(ctx, monkey
     def spawn(argv, output, on_tick=None, *, env=None):
         assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("new@test"))
         assert (Path(env["CLAUDE_CONFIG_DIR"]) / "projects").is_symlink()
-        assert ctx.claude_cred("new@test").get_live() == ctx.snapshot_get("claude", "new@test")
         return 0
     assert L.run(ctx, "claude", [], spawn=spawn, get=lambda *a: (0, "")) == 0
 

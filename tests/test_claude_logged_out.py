@@ -4,36 +4,32 @@ Whatever the cause (another tool rewrote or deleted the seat's item, an old engi
 race), the seat usually still has a good login: put it back where THAT child reads it, as raw JSON,
 and restart on the same seat with resume. Only a seat with no usable login takes the dead-seat hop.
 """
-import json
-
 import pytest
 
-from acctsw import accounts, claudehome, claudesync
+from acctsw import claudehome
 from acctsw import launcher as L
-from acctsw.keychain import _encode
 from tests.conftest import make_claude_blob, strip_settings_arg
-from tests.test_usage import claude_ok_body
 
 BANNER = "⏺ Not logged in · Please run /login\n".encode()
 
 
 def setup(ctx):
-    for email, token in [("b@test", "b"), ("a@test", "a")]:
-        ctx.cred["claude"].set_live(make_claude_blob().replace('"x"', json.dumps(token)))
-        accounts.add(ctx, ctx.load_state(), "claude", email=email)
+    from acctsw.claudehome import new_home_id
+    for email in ["b@test", "a@test"]:
+        state = ctx.load_state()
+        seat = state.upsert_seat("claude", email)
+        if not seat.get("home"):
+            seat["home"] = new_home_id()
+        seat.setdefault("auth", {"logged_in": True, "email": email,
+                                 "checked_at": "2026-01-01T00:00:00Z"})
+        state.set_active("claude", email)
+        state.save()
     assert ctx.load_state().active("claude") == "a@test"
 
 
 def _item(ctx, env):
     """The exact item a child with this env reads: keyed by its CLAUDE_CONFIG_DIR string."""
     return claudehome.service_name(env["CLAUDE_CONFIG_DIR"]), ctx.cred["claude"].account
-
-
-def _ok(seen):
-    def get(url, headers, timeout):
-        seen.append(headers["Authorization"])
-        return 200, claude_ok_body()
-    return get
 
 
 # --- detection --------------------------------------------------------------------------------
@@ -75,36 +71,24 @@ def test_logged_out_banner_is_claude_only():
     assert not L.detect_logged_out("codex", "Not logged in · Run /login\n")
 
 
-@pytest.mark.parametrize("damage", ["wiped", "no_snapshot"])
-def test_seat_without_a_usable_login_takes_the_dead_seat_hop(ctx, damage):
+def test_seat_without_a_usable_login_takes_the_dead_seat_hop(ctx, monkeypatch):
+    """When every seat's auth status is logged-out the launcher hops to the next seat."""
+    from acctsw import claudeauth
     setup(ctx)
+    monkeypatch.setattr(claudeauth, "status", _auth_status({}))  # all seats logged out
     calls, msgs = [], []
-    wiped = json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}})
 
     def spawn(argv, output, on_tick=None, *, env=None):
-        calls.append((argv, env["CLAUDE_CONFIG_DIR"]))
+        calls.append((strip_settings_arg(argv), env["CLAUDE_CONFIG_DIR"]))
         if len(calls) == 1:
-            if damage == "wiped":   # Claude's own verdict on the bytes it held (invalid_grant)
-                ctx.keychain.set_raw(*_item(ctx, env), wiped)
-            else:
-                ctx.keychain.delete(*_item(ctx, env))
-                if damage == "no_snapshot":
-                    ctx.keychain.delete(ctx.keychain_service, ctx.snapshot_key("claude", "a@test"))
             assert output(BANNER)
             return 1
-        assert strip_settings_arg(argv) == ["claude", "--resume", "s1", "continue"]
         return 0
 
-    def get(url, headers, timeout):
-        return (401, "") if headers["Authorization"] == "Bearer a" else (200, claude_ok_body())
-
-    assert L.run(ctx, "claude", ["--session-id", "s1"], spawn=spawn, get=get,
+    assert L.run(ctx, "claude", ["--session-id", "s1"], spawn=spawn,
                  notify=msgs.append) == 0
     assert [home for _, home in calls] == [str(ctx.claude_home(e)) for e in ("a@test", "b@test")]
     assert any("sign in again" in m and "hopping to b@test" in m for m in msgs)
-    if damage == "wiped":
-        assert ctx.keychain.get_raw(claudehome.service_name(str(ctx.claude_home("a@test"))),
-                                    ctx.cred["claude"].account) == wiped   # never overwritten
 
 
 def test_prose_in_a_live_session_never_restarts_it(ctx):

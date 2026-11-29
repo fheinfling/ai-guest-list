@@ -19,11 +19,13 @@ It's two thin pieces over your stock tools:
 - a **menubar app** showing live usage + a one-glance status, and
 - supervised `cx` / `cl` launchers that wrap stock `codex` / `claude` and do the hop for you.
 
-Your stock `codex` / `claude` and their desktop apps keep working **untouched**. Claude seat snapshots,
-API keys and factory credential backups stay in the **macOS Keychain**. Codex seat snapshots are
-`0600` files at `~/.account-switcher/ch/<hash>/auth.json`; the official tools also keep their live logins.
-Each Claude account keeps its own login, so sessions on different accounts no longer log each
-other out. Plain `claude` follows the account you select in the app.
+Your stock `codex` / `claude` and their desktop apps keep working **untouched**. Each Claude seat
+has its own Claude Code folder (`~/.account-switcher/clh/<id>`); you sign in there with
+`claude auth login`, and Claude Code alone keeps and renews that login — the app never reads,
+copies or stores a Claude token. API keys and the Codex factory backup stay in the **macOS
+Keychain**; Codex seat snapshots are `0600` files at `~/.account-switcher/ch/<hash>/auth.json`.
+Sessions on different accounts never log each other out. In terminals the app supervises, plain
+`claude` starts on the seat you select; elsewhere it uses your own `claude auth login`.
 The app talks directly to providers for sign-in, usage and model information; your coding sessions
 connect through the official tools.
 
@@ -51,12 +53,11 @@ connect through the official tools.
   (Team/Enterprise) and a personal one (Pro/Max/Plus) asks first — **switch now** or **not now** —
   every time, unless you turn on **switch automatically between business and personal seats**.
   Cross-tier hops (e.g. Max ↔ Team) need no separate plan-tier question.
-- **Parked seats stay ready.** Shortly before a parked Claude seat's sign-in token lapses, the app
-  lets Claude Code renew it (`claude mcp list` in that seat's home — no model call), so the seat can
-  take over at any time. Parked-seat renewal is always enabled.
 - **Stays put while a seat works.** It keeps the current seat until that seat runs out, then moves
   to the next available one. If all seats are resting, it picks the one that unlocks soonest.
-- **Non-destructive & reversible.** A factory-image backup makes uninstall a clean restore.
+- **Non-destructive & reversible.** Uninstall restores Codex's original login from its factory
+  backup. Claude's own login was never changed; `--purge` also deletes the seat folders and their
+  logins.
 
 ## Features
 
@@ -119,9 +120,8 @@ connect through the official tools.
   codex** in settings.
 - **Switch notifications** — notices are always sent. Mute the app in macOS **System Settings > Notifications**.
 - **Add / remove seats** — official browser sign-in, plus a no-browser path for Codex (paste an
-  `auth.json`). Claude is browser sign-in only: a `claude setup-token` is an env-var token, not the
-  Keychain login the switcher reads. Claude snapshots live in the Keychain; Codex snapshots are
-  `0600` files at `~/.account-switcher/ch/<hash>/auth.json`.
+  `auth.json`). Claude is browser sign-in only, with `claude auth login` in the seat's own folder.
+  Removing a Claude seat deletes its folder and login (after any terminal still on it exits).
 - **Rename subscription seats** — click a seat name, edit **Name**, and save; leave it blank to show the email's local part.
 - **Pay-per-token key seats** — an API key becomes a seat too, for when every subscription is
   resting or when you want one terminal on a specific model. Paid use is off by default,
@@ -201,21 +201,21 @@ ends all paid sessions; a turn already sent may still bill. Subscription childre
 
 Each Claude account keeps its own login. Sessions on different accounts can run side by side
 without logging each other out. Your projects, conversation history, settings and custom tools
-stay available across accounts. Plain `claude` follows the account you select in the app.
+stay available across accounts. In supervised terminals plain `claude` starts on the seat you
+select in the app.
 
 Signing in another account never signs out the others. Use **＋** or **sign in again** in the app,
 or `acctsw signin codex` / `acctsw signin claude`. Each official browser sign-in runs in a
 private home, then identifies the account — from the `id_token` JWT for Codex and from
 `claude auth status` for Claude (no Anthropic API call) — and saves the seat. To repair one
 seat, use `acctsw signin <tool> --seat EMAIL`; signing into a different account leaves that seat
-untouched. `acctsw add <tool>` can still import an existing stock login.
+untouched. `acctsw add codex` can still import an existing stock Codex login; `acctsw add claude`
+signs in, because a Claude login is never imported or copied.
 
-Through the wrappers, `codex logout` and `claude auth logout` remove only the stock login when
-it belongs to a registered seat. Use the app's sign-out to really sign a seat out. Plain tools
-stay logged out until the next manual seat switch or explicit sign-in; background polling and
-automatic switches do not restore that stock login. `codex logout --revoke` or
-`claude auth logout --revoke` explicitly runs the official revoking logout, affecting any seat
-sharing that login.
+Through the wrappers, `codex logout` removes only the stock Codex login when it belongs to a
+registered seat; use the app's sign-out to really sign a seat out, and `codex logout --revoke` for
+the official revoking logout. `claude auth logout` is Claude Code's own and acts on the login of
+the folder it runs in — the stock one outside the app; seats are signed out or removed in the app.
 
 A `/logout` inside a running Claude session or logout inside the Codex TUI cannot be intercepted.
 It revokes that session's own login; in a private seat home, that is the seat's login.
@@ -240,9 +240,20 @@ The usage image is indexed from synthetic logs written to a throwaway store, nev
 
 ## Safety & security
 
-Claude seat snapshots, API keys and factory credential backups are stored in the Keychain.
-Codex seat snapshots are `0600` files at `~/.account-switcher/ch/<hash>/auth.json`, written atomically.
-The switcher also reads and updates the official tools' live credential stores.
+**Claude logins are Claude Code's alone.** Each seat signs in with `claude auth login` inside its
+own folder; Claude Code stores and renews that login in the Keychain item it names after the
+folder. The app never reads, copies, stores or forwards a Claude token, calls no Anthropic endpoint
+with one and never proxies Claude Code. It learns a seat's account and plan from
+`claude auth status` and its usage from Claude Code's own status line and session logs. The only
+thing it does to a Claude login item is delete it — when you remove a seat, a sign-in fails, or the
+one-time migration from older versions drops the copies those versions kept (including the stock
+`Claude Code-credentials` copy of a seat's login; plain `claude` outside the app then needs one
+`claude auth login`). A test scans the source and runs sign-in, launch, limit hop, usage poll,
+migration and uninstall against a Keychain that fails on any Claude read or write.
+
+API keys and the Codex factory backup are stored in the Keychain. Codex seat snapshots are `0600`
+files at `~/.account-switcher/ch/<hash>/auth.json`, written atomically; the switcher reads and
+updates Codex's live `auth.json`.
 
 **Usage history.** The usage view reads token counts, model names and timestamps from the local
 Claude (`~/.claude/projects`) and Codex (`~/.codex/sessions`) logs into `~/.account-switcher/usage.sqlite`

@@ -562,8 +562,8 @@ def _wait_for_unlock(ctx: Context, tool: str, notify: Notifier,
         # instantly, and max() with the slept-forward ``virtual`` keeps the loop terminating for both.
         return max(now(), virtual)
 
-    # The Claude UA shells out to `claude --version` — compute it ONCE per wait, not per poll.
-    ua = usage_mod.claude_user_agent(getattr(ctx, "claude_bin", None)) if tool == "claude" else None
+    # compliance/5-no-token-storage: Claude uses local recordings, not network calls.
+    ua = None
     hard_cap = start + DEFAULT_COOLDOWN   # bound for a give_up that advertised NO unlock time
     # Forced verify sweep before any give-up (Fix A, all entries). At COLD START only,
     # trust_reactive_lag=False also lets a fresh "still has credit" reading clear a stale near-max
@@ -1618,10 +1618,10 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
         # Credential flow (e.g. `claude auth login`): use exec_stock routing so the OAuth
         # localhost-callback + interactive prompts work exactly as they do for a plain invocation.
         return exec_stock(ctx, tool, args)
-    if tool == "claude" and key is None:
-        from . import claudehome, claudesync
-        claudesync.converge(ctx)
-        claudehome.prepare_all(ctx)
+    if tool == "claude":
+        from . import claudemigrate
+        if not claudemigrate.done(ctx):
+            claudemigrate.run(ctx)   # once: drops the token copies older versions kept
     state = ctx.load_state()
     if tool == "claude" and not _claude_is_session(args):
         if key is not None:
@@ -1707,23 +1707,11 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
     claude_exit_verifications = set()
 
     def _sync_claude_home(email):
-        from . import claudehome, claudesync
-        unverified = ((ctx.claude_home(email) / ".acctsw-unverified").exists()
-                      and email not in claude_exit_verifications)
-        claude_exit_verifications.add(email)
-        claudesync.converge(ctx, verify=email if unverified else None)
-        current = ctx.claude_cred(email).get_live()
-        seen = claudesync.tracker(ctx).seen.get(email)
+        from . import claudehome
         with ctx.locked():
             st = ctx.load_state()
             if st.get_seat("claude", email) is None:
                 return
-            if (email not in claude_home_warnings and seen and seen.blob == current
-                    and ((seen.email and email_key(seen.email) != email_key(email))
-                         or (not seen.email and current != ctx.snapshot_get("claude", email)))):
-                claude_home_warnings.add(email)
-                notify(f"claude: login in {email}'s home could not be identified as {email}; "
-                       "credentials retained there, re-add the intended account")
             claudehome.merge_config(ctx, email)
 
     auth_failed: set = set()   # seats whose token died THIS run — skip them for the rest of it
@@ -2110,8 +2098,7 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
         excluded = set(auth_failed)
         if blocked_email:
             excluded.add(blocked_email)  # a landing seat must differ from the still-running seat
-        ua = (usage_mod.claude_user_agent(getattr(ctx, "claude_bin", None))
-              if tool == "claude" else None)
+        ua = None  # compliance/5-no-token-storage: Claude has no network UA
 
         def _watch() -> None:
             while not watcher_stop.is_set():
@@ -2788,9 +2775,6 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                     if tool == "claude" and auto_continue:
                         argv = [*argv, AUTO_CONTINUE_PROMPT]
             auto_continue = False
-            if tool == "claude":
-                claudesync.converge(ctx)
-                claudehome.prepare_all(ctx)
             with ctx.locked():
                 st = ctx.load_state()
                 # The seat could have gone during the preparation above; never fall back from it.
@@ -2890,9 +2874,12 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 if request != seen_manual_switch:
                     seen_manual_switch = request
                     target = request.get("email") if isinstance(request, dict) else None
+                    _target_seat = snap.get_seat(tool, target) if target else None
+                    _target_logged_in = (tool == "claude" and
+                                         (_target_seat or {}).get("auth", {}).get("logged_in", True) is not False)
                     if (target and target != billed and target == snap.active(tool)
-                            and snap.get_seat(tool, target) is not None
-                            and ctx.snapshot_get(tool, target)):
+                            and _target_seat is not None
+                            and (_target_logged_in or ctx.snapshot_get(tool, target))):
                         if kinds is not None and not kinds.approved(
                                 snap, tool, billed, target, now(), home=launch_email):
                             # The click would carry THIS session across business/personal: ask
@@ -3527,8 +3514,11 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 with ctx.locked():
                     state = ctx.load_state()
                     target = state.active(tool)
-                    if (not target or state.get_seat(tool, target) is None
-                            or not ctx.snapshot_get(tool, target)):
+                    _tgt_seat = state.get_seat(tool, target) if target else None
+                    _tgt_ok = (tool == "claude" and
+                               (_tgt_seat or {}).get("auth", {}).get("logged_in", True) is not False
+                               ) or bool(ctx.snapshot_get(tool, target))
+                    if not target or _tgt_seat is None or not _tgt_ok:
                         notify(f"{tool}: selected seat is no longer available; resume after choosing a seat")
                         return status
                     # A click across business/personal rode on the user's approval: spend it.
@@ -3583,8 +3573,7 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 if (status > 0 and status not in _ABORT_EXITS and switches < max_switches
                         and auto_switch and (tool != "claude" or _capture_claude_resume())
                         and _exec_blocker() is None):
-                    ua = (usage_mod.claude_user_agent(getattr(ctx, "claude_bin", None))
-                          if tool == "claude" else None)  # subprocess — before the state flock
+                    ua = None  # compliance/5-no-token-storage: Claude has no network UA
                     active = running_seat()   # the seat the child was billed to when it exited
                     with ctx.locked():
                         state = ctx.load_state()
@@ -3696,6 +3685,12 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
         # Clear before credential reconciliation so observers never report a session whose child has
         # already exited merely because sync-back is waiting on the state lock or filesystem.
         clear_session(ctx.data_dir, tool)
+        if tool == "claude":
+            try:
+                from . import claudeseat
+                claudeseat.release(ctx, os.getpid())   # folders retired while we ran on them
+            except Exception:
+                pass
         if exec_claimed is not None:
             session_mod.release_thread(ctx.data_dir, tool)
         if key_request is not None:

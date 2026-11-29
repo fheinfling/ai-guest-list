@@ -1,33 +1,18 @@
-"""Claude subscription homes: private OAuth item and identity, shared user workspace.
+"""Claude subscription homes: shared user workspace and config merging.
 
-clh/<hashed email> is separate from Codex/BYOK's ch/<id>. Claude hashes the NFC config-dir
-STRING (no realpath, slash stripping or expansion) for its Keychain service; always pass the exact
-absolute home spelling we hash. Only Claude spends refresh tokens. Existing items always win over
-migration snapshots, including after a crash; a launch never reinstalls an older refresh token.
+clh/<random 8-hex id> (seat["home"]) is the CLAUDE_CONFIG_DIR for each seat. Settings, skills,
+agents, plugins, hooks, CLAUDE.md, projects/transcripts and other ordinary entries are symlinked
+to the user's real config dir. Per-seat private items (credentials, account/policy caches, daemon
+runtime) are NEVER symlinked.
 
-Settings, skills, agents, plugins, hooks, CLAUDE.md, projects/transcripts and other ordinary entries
-are symlinked to the user's real config dir. Reuse Codex's promotion/parking for atomic-renamed
-shared files, only when no supervised Claude child is alive. Missing shared directories are created
-before linking so a first child cannot grow a private transcript/skills tree.
+.claude.json (and legacy .config.json) is NOT symlinked. Instead a three-way merge propagates
+only an explicit set of user configuration fields (MCP servers, project intent, onboarding,
+UI preferences) between the per-seat file and the shared canonical config at launch and exit.
+Session metrics, tip counters and unrecognised fields stay private.
 
-.claude.json (and legacy .config.json), credentials, account/policy caches and daemon/job runtime
-are PRIVATE. A global-config symlink would share oauthAccount and undo credential isolation.
-Instead three-way merge an explicit set of user configuration fields at launch/exit: MCP servers,
-project intent (trust/permissions/MCP), onboarding and UI preferences. Session metrics, tip counters
-and unrecognised fields stay private. A private baseline records shared intent each home last saw.
-Unrelated concurrent edits merge recursively; canonical changes win conflicts for that key only,
-without parking or replacing identity. Unrecognised fields stay private, so new identity
-fields cannot leak between seats. Config labels are UI hints and NEVER identity proof. Identity is copied only from a matching captured login; migrated
-snapshots get an email hint until Claude obtains the full profile. No account UUID is invented.
-
-Migration verifies the snapshot's token owner via the OAuth profile endpoint before seeding.
-A proven mismatch flags auth_error and quarantines the seat without installing those bytes.
-An inconclusive (often expired) snapshot may seed once, marked unverified; after the first child
-use the profile is retried, and a mismatch quarantines the home and flags re-add. Never refresh to
-learn an owner. A proven same-seat stock item competes with a matching/unknown snapshot by finite
-expiresAt; use stock only when it is provably newer (or byte-identical). Existing home items win.
-Resolve migration plans before taking the store lock; recheck snapshot/stock bytes before seeding.
-Same-account rotation coordination lives in claudesync; .claude.json is only for Claude's UI.
+This module never reads credential bytes and never writes Keychain items (except delete).
+Claude logins live only in each seat's own folder, managed by Claude Code itself via
+``claude auth login``.
 """
 from __future__ import annotations
 
@@ -36,28 +21,23 @@ from .util import email_key
 import hashlib
 import secrets
 from contextlib import contextmanager
-from datetime import timedelta
 import json
 import logging
 import os
 from pathlib import Path
-import subprocess
-import tempfile
 import threading
 import time
 import unicodedata
 
 from . import codexhome
-from .errors import AcctswError, CredentialIdentityMismatch, MissingSnapshot
-from .keychain import KeychainError
-from .util import atomic_write_text, iso, now, parse_iso
+from .errors import AcctswError, CredentialIdentityMismatch
+from .util import atomic_write_text, iso, now
 
 PRIVATE = frozenset({
     ".claude.json", ".config.json", ".claude.json.backup", ".credentials.json",
-    ".acctsw-shared.json", "backups", "statsig", "remote-settings.json", "policy-limits.json",
-    ".acctsw-seeded",
-    "managed-settings.json", "hfi-auth.json", ".session_ingress_token", "daemon", "daemon.json",
-    "jobs", "teams", "usage-data",
+    ".acctsw-shared.json", ".acctsw-seeded", "backups", "statsig", "remote-settings.json",
+    "policy-limits.json", "managed-settings.json", "hfi-auth.json", ".session_ingress_token",
+    "daemon", "daemon.json", "jobs", "teams", "usage-data",
 })
 SHARED_CONFIG = frozenset({
     "projects", "mcpServers", "hasCompletedOnboarding", "lastOnboardingVersion", "theme",
@@ -265,48 +245,14 @@ def merge_config(ctx, email: str, *, capture: bool = False, home: Path | None = 
         atomic_write_text(baseline, text, mode=0o600)
 
 
-def prepare(ctx, email: str) -> None:
-    """Resolve a migration plan with no store lock; unchanged inputs reuse their exact-byte proof."""
-    from . import identity
-    from .claudesync import newest
-    if ctx.claude_cred(email).get_live() is not None:
-        return
-    if ctx._store_lock_held():
-        raise RuntimeError("Claude migration requires an unlocked store")
-    snapshot, stock = ctx.snapshot_get("claude", email), ctx.cred["claude"].get_live()
-    plans = ctx.__dict__.setdefault("_claude_migrations", {})
-    old = plans.get(email)
-    if old and old[:2] == (snapshot, stock):
-        return
-    owner = identity.claude_profile_email(snapshot, ctx.claude_bin) if snapshot else None
-    from .claudesync import cached_identity
-    stock_answer = cached_identity(ctx) if stock else None
-    stock_owner = stock_answer.email if stock_answer and stock_answer.blob == stock else None
-    seed, proven = snapshot, bool(owner)
-    mismatch = bool(owner and email_key(owner) != email_key(email))
-    if not mismatch and stock_owner and email_key(stock_owner) == email_key(email):
-        candidate = newest([snapshot, stock]) if snapshot else stock
-        if candidate == stock:
-            seed, proven = stock, True
-    plans[email] = (snapshot, stock, seed, proven, mismatch)
+def ensure_home(ctx, email: str, *, promote: bool = False) -> Path:
+    """Set up shared symlinks and merge config for a Claude seat's home directory.
 
-
-def prepare_all(ctx) -> None:
-    """Prepare homes without letting a failed preparation abort the remaining seats."""
-    for email in ctx.load_state().accounts("claude"):
-        try:
-            prepare(ctx, email)
-        except (KeychainError, OSError):
-            # Leave this home alone if preparation itself failed.
-            logging.getLogger(__name__).warning("Skipping unreadable Claude home for %s", email)
-
-
-def ensure_home(ctx, email: str, *, promote: bool = False, capture: bool = False) -> Path:
+    The home must already exist (created at sign-in time by claudeseat.new_home). This function
+    only manages symlinks and config merging; it never touches credential bytes.
+    Caller holds the store lock.
+    """
     home, real = ctx.claude_home(email), ctx._claude_real
-    if not capture and not ctx._store_lock_held():
-        prepare(ctx, email)
-    if not capture and (home / ".acctsw-quarantined").exists():
-        raise CredentialIdentityMismatch("Claude seat needs re-add")
     if home.parent.is_symlink() or home.is_symlink():
         raise CredentialIdentityMismatch("Claude seat home must be a private directory")
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -328,163 +274,12 @@ def ensure_home(ctx, email: str, *, promote: bool = False, capture: bool = False
             link.unlink()
         if not link.exists() and not link.is_symlink():
             link.symlink_to(entry)
-    merge_config(ctx, email, capture=capture)
-    item = ctx.claude_cred(email)
-    if item.get_live() is None:
-        if (home / ".acctsw-seeded").exists() and not capture:
-            raise MissingSnapshot(f"credentials removed from claude:{email} home — re-add this seat")
-        blob = ctx.snapshot_get("claude", email)
-        if not capture:
-            plan = ctx.__dict__.get("_claude_migrations", {}).get(email)
-            if (not plan or plan[:2] != (blob, ctx.cred["claude"].get_live())):
-                raise MissingSnapshot("Claude migration changed — retry outside the store lock")
-            _, _, blob, proven, mismatch = plan
-            if mismatch:
-                from .claudesync import quarantine
-                quarantine(ctx, ctx.load_state(), email)
-                raise CredentialIdentityMismatch("Claude snapshot owner differs — re-add this seat")
-            if not proven:
-                atomic_write_text(home / ".acctsw-unverified", "1", mode=0o600)
-        if blob is None:
-            raise MissingSnapshot(f"stored creds for claude:{email} not found — re-add this seat")
-        # A child or another supervisor may have installed credentials during preparation.
-        if item.get_live() is None:
-            ctx.require_credential_writer()
-            item.set_live(blob)
-            if not capture and proven and ctx.snapshot_get("claude", email) == plan[0]:
-                ctx.snapshot_set("claude", email, blob)
-    atomic_write_text(home / ".acctsw-seeded", "1", mode=0o600)
+    merge_config(ctx, email)
     return home
 
 
-def save(ctx, email: str, blob: str) -> None:
-    """An identified fresh login explicitly replaces this seat's credentials, never another's."""
-    # The snapshot is saved by the caller first, so a crash cannot lose the captured login.
-    ensure_home(ctx, email, capture=True)
-    ctx.require_credential_writer()
-    ctx.claude_cred(email).set_live(blob)
-    for marker in (".acctsw-quarantined", ".acctsw-unverified"):
-        (ctx.claude_home(email) / marker).unlink(missing_ok=True)
-
-
-def mirror_identity(ctx, email: str) -> None:
-    """A deliberate stock switch must move the profile with the tokens, just like /login does."""
-    path = config_path(ctx._claude_real, explicit=ctx.claude_config_explicit)
-    with _config_lock(path) as owned:
-        if not owned or not owned():
-            raise AcctswError("Claude config is busy — retry the switch")
-        config = _read(path)
-        config["oauthAccount"] = _read(ctx.claude_home(email) / ".claude.json")["oauthAccount"]
-        atomic_write_text(path, json.dumps(config, indent=2), mode=0o600)
-
-
-def load(ctx, email: str, *, strict: bool = False) -> str | None:
-    """Fresh per-seat bytes; a different /login identity is never attributed to the old seat."""
-    home = ctx.claude_home(email)
-    if not home.exists():
-        return ctx.snapshot_get("claude", email, strict=strict)  # pre-migration
-    if (home / ".acctsw-quarantined").exists():
-        return None
-    return ctx.claude_cred(email).get_live(strict=strict)
-
-
-def keep_warm(ctx, at=None, *, run=None) -> str | None:
-    """Ask Claude Code to renew at most one idle parked home's expiring access token.
-
-    Never seed a home or spend a refresh token ourselves. The slow child runs without the store
-    lock; only its attempt record is written under the lock, onto freshly loaded state.
-    """
-    from . import session
-    from .claudesync import expiry
-
-    log = logging.getLogger(__name__)
-    try:
-        at = at or now()
-        state = ctx.load_state()
-        if not state.settings()["keep_warm"]:
-            return None
-        busy = {email_key(record.get(key, ""))
-                for record in session.active_sessions(ctx.data_dir, "claude")
-                for key in ("email", "home")}
-        for email, seat in state.accounts("claude").items():
-            if email == state.active("claude") or email_key(email) in busy:
-                continue
-            home = ctx.claude_home(email)
-            if (not home.is_dir() or not (home / ".acctsw-seeded").is_file()
-                    or (home / ".acctsw-quarantined").exists()):
-                continue
-            if (seat.get("signin") or {}).get("signed_out"):
-                continue
-            warm = seat.get("warm") or {}
-            last = parse_iso(warm.get("at"))
-            cooldown = timedelta(hours=24 if warm.get("fails", 0) >= 2 else 3)
-            if last is not None and at - last <= cooldown:
-                continue
-            item = ctx.claude_cred(email)
-            blob = item.get_live()  # tolerant home read, never a migration snapshot
-            before = expiry(blob)
-            if before is None or before > (at + timedelta(minutes=30)).timestamp() * 1000:
-                continue
-            oauth = json.loads(blob).get("claudeAiOauth") or {}
-            if not all(isinstance(oauth.get(k), str) and oauth[k]
-                       for k in ("accessToken", "refreshToken")):
-                continue
-
-            ok = False
-            try:
-                env = os.environ.copy()
-                env["CLAUDE_CONFIG_DIR"] = str(home)
-                with tempfile.TemporaryDirectory(prefix="acctsw-warm-") as cwd:
-                    (run or subprocess.run)(
-                        [ctx.claude_bin or "claude", "mcp", "list"], env=env, cwd=cwd,
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL, timeout=60,
-                    )
-            except Exception as exc:
-                log.warning("Claude keep-warm runner failed (%s)", type(exc).__name__)
-            try:
-                after = expiry(item.get_live())
-                ok = after is not None and after > before
-            except Exception as exc:
-                log.warning("Claude keep-warm credential read failed (%s)", type(exc).__name__)
-            with ctx.locked():
-                current = ctx.load_state()
-                seat = current.get_seat("claude", email)
-                if seat is not None:
-                    fails = (seat.get("warm") or {}).get("fails", 0)
-                    seat["warm"] = {"at": iso(at), "ok": ok, "fails": 0 if ok else fails + 1}
-                    current.save()
-            return email
-    except Exception as exc:
-        # Background maintenance must never break a usage poll or log credential bytes.
-        log.warning("Claude keep-warm failed (%s)", type(exc).__name__)
-    return None
-
-
-def sync_back(ctx, state, email: str, *, live_identity=None) -> bool:
-    """Capture only this home's proven identity and exact bytes; never adopt a foreign login."""
-    from . import identity, accounts
-    resolved = live_identity or identity.claude_live_identity(ctx, email=email)
-    if state.get_seat("claude", email) is None:
-        return False
-    if (resolved.blob and resolved.email and email_key(resolved.email) != email_key(email)
-            and ctx.claude_cred(email).get_live() == resolved.blob):
-        from .claudesync import quarantine
-        quarantine(ctx, state, email)
-        return False
-    if (not resolved.blob or not resolved.email or email_key(resolved.email) != email_key(email)
-            or ctx.claude_cred(email).get_live() != resolved.blob
-            or state.get_seat("claude", email) is None):
-        return False
-    (ctx.claude_home(email) / ".acctsw-unverified").unlink(missing_ok=True)
-    if ctx.snapshot_get("claude", email) != resolved.blob:
-        ctx.snapshot_set("claude", email, resolved.blob)
-        accounts._creds_refreshed(state, "claude", email)
-        state.save()
-    return True
-
-
 def delete(ctx, email: str) -> None:
+    """Delete a seat's home folder and its per-home Keychain item. Delete-only, never reads."""
     item = ctx.claude_cred(email)
     item.keychain.delete(item.service, item.account)
     codexhome._remove(ctx.claude_home(email))

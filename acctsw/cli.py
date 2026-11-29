@@ -285,14 +285,9 @@ def _cmd_daemons(ctx: Context, ns) -> int:
 
 
 def _cmd_switch(ctx: Context, ns) -> int:
-    if ns.tool == "claude":
-        from . import claudehome, claudesync
-        claudesync.converge(ctx)
-        claudehome.prepare(ctx, ns.email)
-    live_identity = claudesync.cached_identity(ctx) if ns.tool == "claude" else None
     with ctx.locked():
         state = ctx.load_state()
-        do_switch(ctx, state, ns.tool, ns.email, manual=True, live_identity=live_identity)
+        do_switch(ctx, state, ns.tool, ns.email, manual=True)
     print(f"✓ {ns.tool} is now on {ns.email}")
     return EXIT_OK
 
@@ -301,12 +296,8 @@ def _cmd_usage(ctx: Context, ns) -> int:
     from . import usage as usage_mod
     requested = getattr(ns, "tool", None)
     before = ctx.load_state()
-    if requested in (None, "claude") and before.accounts("claude"):
-        # `claude --version` may stall for 10 seconds. Resolve the User-Agent before the state flock;
-        # refresh receives an explicit value and therefore cannot spawn the CLI while locked.
-        claude_ua = usage_mod.claude_user_agent(ctx.claude_bin)
-    else:
-        claude_ua = P.CLAUDE_USER_AGENT_FALLBACK
+    # compliance/5-no-token-storage: Claude no longer makes network calls; UA is unused for Claude.
+    claude_ua = None
     with ctx.locked():  # refresh writes creds on the 401 path — must hold the cross-process lock
         state = ctx.load_state()
         summary = usage_mod.refresh(ctx, state, tool=requested, user_agent=claude_ua)
@@ -532,8 +523,8 @@ def main(argv: list[str] | None = None) -> int:
         # A feature handshake, not a version comparison: development builds can share a version
         # while exposing different options. Keep this before Context/Keychain/store access.
         # The version rides along so the app can tell an older engine from a missing feature.
-        from .engine import identity
-        print(json.dumps(identity()))
+        from . import engine as _engine_mod
+        print(json.dumps(_engine_mod.identity()))
         return EXIT_OK
     if not ns.command:
         parser.print_help()

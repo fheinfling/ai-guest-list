@@ -11,12 +11,11 @@ import pytest
 
 from acctsw import accounts as acct
 from acctsw import launcher as L
-from acctsw import identity as identity_mod
 from acctsw.launcher import (NoSeats, build_cmd, resume_cmd, detect_event,
                              detect_hard_limit, handle_limit, handle_auth_dead, run)
 from acctsw.util import now, iso
 from datetime import timedelta
-from tests.conftest import make_claude_blob, make_codex_blob, strip_settings_arg, write_claude_recording
+from tests.conftest import make_codex_blob, strip_settings_arg, write_claude_recording
 from tests.test_rollout import (OUT_OF_CREDITS, task_complete_error_line, token_count_line,
                                 window, write_rollout)
 from tests.test_usage import (fake_get, claude_ok_body, codex_credits_depleted_body,
@@ -137,11 +136,22 @@ def _two_realistic_codex_aliases(ctx):
     return ctx.load_state()
 
 
+def _add_claude_seat(ctx, email):
+    from acctsw.claudehome import new_home_id
+    state = ctx.load_state()
+    seat = state.upsert_seat("claude", email)
+    if not seat.get("home"):
+        seat["home"] = new_home_id()
+    seat.setdefault("auth", {"logged_in": True, "email": email,
+                             "checked_at": "2026-01-01T00:00:00Z"})
+    state.set_active("claude", email)
+    state.save()
+    return ctx.load_state()
+
+
 def _two_claude(ctx):
     for em in ("c1@x.com", "c2@x.com"):
-        ctx.cred["claude"].set_live(make_claude_blob())
-        state = ctx.load_state()
-        acct.add(ctx, state, "claude", email=em)
+        _add_claude_seat(ctx, em)
     from acctsw.switch import switch
     state = ctx.load_state()
     switch(ctx, state, "claude", "c1@x.com")
@@ -448,47 +458,6 @@ def test_run_clean_exit_no_switch(ctx):
     assert len(spawn.calls) == 1
     assert ctx.load_state().active("codex") == "a@x.com"
 
-
-def test_run_claude_no_switch_skips_identity_cli(ctx, monkeypatch):
-    """An already-chosen Claude seat must launch without paying for the Claude profile request."""
-    ctx.cred["claude"].set_live(make_claude_blob())
-    acct.add(ctx, ctx.load_state(), "claude", email="solo@x.com")
-
-    def unexpected_identity(_ctx):
-        raise AssertionError("no-switch Claude launch resolved live identity")
-
-    monkeypatch.setattr(identity_mod, "claude_live_identity", unexpected_identity)
-    spawn = FakeSpawn([(b"all good, done\n", 0)])
-
-    assert run(ctx, "claude", [], spawn=spawn, get=fake_get({})) == 0
-    assert len(spawn.calls) == 1
-
-
-def test_run_claude_hop_leaves_stock_identity_alone(ctx, monkeypatch):
-    """A Claude hop uses private credentials without probing the unrelated stock item."""
-    state = _two_claude(ctx)  # active c1
-    state.set_limited_until(
-        "claude", "c1@x.com", iso(now() + timedelta(hours=1)), source="usage"
-    )
-    state.save()
-    events = []
-
-    def resolve_identity(_ctx):
-        events.append("identity")
-        return identity_mod.ClaudeLiveIdentity(
-            blob=ctx.cred["claude"].get_live(), email="c1@x.com"
-        )
-
-    def spawn(argv, on_output, on_tick=None, *, env=None):
-        events.append("spawn")
-        on_output(b"all good, done\n")
-        return 0
-
-    monkeypatch.setattr(identity_mod, "claude_live_identity", resolve_identity)
-
-    assert run(ctx, "claude", [], spawn=spawn, get=fake_get({})) == 0
-    assert events == ["spawn"]
-    assert ctx.load_state().active("claude") == "c2@x.com"
 
 
 def test_run_switches_and_resumes_on_limit(ctx):
@@ -1168,12 +1137,7 @@ def test_activate_codex_home_promotes_only_without_a_live_session(ctx, monkeypat
 
 
 def test_run_claude_resume_uses_exact_session_id(ctx):
-    for em in ("c1@x.com", "c2@x.com"):
-        ctx.cred["claude"].set_live(__import__("tests.conftest", fromlist=["make_claude_blob"]).make_claude_blob())
-        st = ctx.load_state()
-        acct.add(ctx, st, "claude", email=em)
-    from acctsw.switch import switch
-    switch(ctx, ctx.load_state(), "claude", "c1@x.com")
+    _two_claude(ctx)
     write_claude_recording(ctx, "c1@x.com")
     spawn = FakeSpawn([(b"usage limit reached\n", 1), (b"resumed\n", 0)])
     rc = run(ctx, "claude", [], spawn=spawn, get=fake_get({}), notify=lambda m: None)
@@ -1308,9 +1272,8 @@ def test_wait_for_unlock_forced_verify_clears_stale_reactive_flag_when_waiting_d
     """Fix A / Issue 3: a single seat carrying a STALE FUTURE reactive flag (a leftover false
     positive) must not instant-give-up when waiting is DISABLED. The forced cold-start verify sweep
     still runs; a healthy (5% used) fetch clears the flag, so the wait returns the seat — not None."""
-    ctx.cred["claude"].set_live(make_claude_blob())
+    _add_claude_seat(ctx, "solo@x.com")
     state = ctx.load_state()
-    acct.add(ctx, state, "claude", email="solo@x.com")
     state.set_limited_until("claude", "solo@x.com", iso(now() + timedelta(hours=4)), source="reactive")
     state.save()
     monkeypatch.setenv(L.WAIT_ON_ALL_RESTING_ENV, "0")
@@ -1325,9 +1288,8 @@ def test_wait_for_unlock_forced_verify_clears_stale_reactive_flag_when_waiting_d
 def test_wait_for_unlock_forced_verify_clears_stale_reactive_flag_when_waiting_enabled(ctx):
     """Same self-heal with waiting ENABLED: the forced sweep clears the stale reactive flag and the
     seat is returned immediately, without any sleep."""
-    ctx.cred["claude"].set_live(make_claude_blob())
+    _add_claude_seat(ctx, "solo@x.com")
     state = ctx.load_state()
-    acct.add(ctx, state, "claude", email="solo@x.com")
     state.set_limited_until("claude", "solo@x.com", iso(now() + timedelta(hours=4)), source="reactive")
     state.save()
     sleeps = []
@@ -1351,9 +1313,8 @@ def test_run_pre_launch_sweep_clears_near_max_reactive_flag(ctx):
     """Fix B end-to-end: a single seat carrying a near-max (95%) reactive flag reads all_limited at
     startup, but the pre-launch forced sweep (trust_reactive_lag=False) sees the seat is below the
     real limit, clears the stale guess, and the session starts immediately — no instant give-up."""
-    ctx.cred["claude"].set_live(make_claude_blob())
+    _add_claude_seat(ctx, "solo@x.com")
     state = ctx.load_state()
-    acct.add(ctx, state, "claude", email="solo@x.com")
     state.set_limited_until("claude", "solo@x.com", iso(now() + timedelta(hours=4)), source="reactive")
     state.save()
     sleeps = []
@@ -1610,42 +1571,6 @@ def test_reset_terminal_noop_on_non_tty():
         os.close(r)
         os.close(w)
 
-
-def test_run_claude_exit_syncs_back_rotated_creds(ctx, monkeypatch):
-    """Claude rotates refresh tokens mid-session and the LIVE copy is the freshest one. If exit
-    doesn't sync it into the seat's snapshot, an out-of-band login that replaces the live item next
-    loses those bytes outright — the snapshot keeps a superseded token and the seat quietly stops
-    working (switch.sync_back's module docstring is explicit about this)."""
-    ctx.cred["claude"].set_live(make_claude_blob())
-    acct.add(ctx, ctx.load_state(), "claude", email="solo@x.com")
-    rotated = make_claude_blob("max").replace('"accessToken": "x"', '"accessToken": "rotated"')
-
-    def rotate_mid_session(_argv, on_output, on_tick=None, *, env=None):
-        ctx.claude_cred("solo@x.com").set_live(rotated)   # child rotates its private item
-        on_output(b"done\n")
-        return 0
-
-    monkeypatch.setattr(
-        identity_mod, "claude_live_identity",
-        lambda _c, **kw: identity_mod.ClaudeLiveIdentity(blob=(ctx.claude_cred(kw["email"]) if kw.get("email") else ctx.cred["claude"]).get_live(),
-                                                     email="solo@x.com" if kw.get("email") else None))
-
-    assert run(ctx, "claude", [], spawn=rotate_mid_session, get=fake_get({})) == 0
-    assert ctx.snapshot_get("claude", "solo@x.com") == rotated
-
-
-def test_run_claude_exit_without_rotation_skips_identity_cli(ctx, monkeypatch):
-    """The sync-back is preserved, but its COST is not paid when there is nothing to preserve: an
-    unchanged live blob is byte-identical to the snapshot, so no Claude profile request is sent."""
-    ctx.cred["claude"].set_live(make_claude_blob())
-    acct.add(ctx, ctx.load_state(), "claude", email="solo@x.com")
-
-    def unexpected_identity(_ctx):
-        raise AssertionError("unrotated Claude exit resolved live identity")
-
-    monkeypatch.setattr(identity_mod, "claude_live_identity", unexpected_identity)
-
-    assert run(ctx, "claude", [], spawn=FakeSpawn([(b"done\n", 0)]), get=fake_get({})) == 0
 
 
 def test_run_exit_hop_off_revoked_seat_says_entitlement_not_limit(ctx):

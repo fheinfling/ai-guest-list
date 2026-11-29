@@ -297,14 +297,6 @@ def account_workspace(tool: str, blob: str | None) -> str | None:
     return None
 
 
-def claude_token(blob: str) -> str | None:
-    try:
-        data = json.loads(blob)
-    except (json.JSONDecodeError, TypeError):
-        return None
-    return (data.get("claudeAiOauth") or {}).get("accessToken")
-
-
 def _codex_access_token_expired(blob: str) -> bool:
     """Local expiry explains a usage 401; it does not prove the session was revoked.
 
@@ -324,26 +316,6 @@ def _codex_access_token_expired(blob: str) -> bool:
     expiry = claims.get("exp") if isinstance(claims, dict) else None
     return (isinstance(expiry, (int, float)) and not isinstance(expiry, bool)
             and 0 < expiry <= now().timestamp())
-
-
-def _claude_access_token_expired(blob: str) -> bool:
-    """An expired access token with a refresh credential is not proof of a signed-out session.
-
-    Claude owns token renewal. The usage reader must neither rotate its refresh token nor ask
-    the user to sign in merely because this short-lived access token has reached its expiry.
-    """
-    try:
-        data = json.loads(blob)
-    except (json.JSONDecodeError, TypeError):
-        return False
-    oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
-    if not isinstance(oauth, dict):
-        return False
-    refresh = oauth.get("refreshToken")
-    expiry = oauth.get("expiresAt")
-    return (isinstance(refresh, str) and bool(refresh)
-            and isinstance(expiry, (int, float)) and not isinstance(expiry, bool)
-            and 0 < expiry <= now().timestamp() * 1000)
 
 
 # --- sign-in classification -------------------------------------------------------------------
@@ -383,30 +355,19 @@ def login_usable(tool: str, blob: str | None, at=None) -> bool:
         tokens = tokens if isinstance(tokens, dict) else {}
         return any(isinstance(v, str) and v for v in (
             tokens.get("access_token"), tokens.get("refresh_token"), data.get("OPENAI_API_KEY")))
-    oauth = data.get("claudeAiOauth")
-    if not isinstance(oauth, dict):
-        return False
-    return (_live_token(oauth.get("accessToken"), oauth.get("expiresAt"), at)
-            or _live_token(oauth.get("refreshToken"), oauth.get("refreshTokenExpiresAt"), at))
+    # compliance/5-no-token-storage: Claude credential bytes never leave the seat home.
+    # Login status comes from seat["auth"] (claudeauth.status), not from blob inspection.
+    return False
 
 
 def signin_expires_at(tool: str, blob: str | None):
-    """When this login stops renewing itself: Claude's ``refreshTokenExpiresAt``. Codex's auth file
-    states no refresh expiry, so it has none."""
-    if tool != "claude":
-        return None
-    try:
-        oauth = json.loads(blob)["claudeAiOauth"]
-    except (json.JSONDecodeError, TypeError, KeyError):
-        return None
-    expiry = _epoch_ms(oauth.get("refreshTokenExpiresAt")) if isinstance(oauth, dict) else None
-    if expiry is None:
-        return None
-    from datetime import datetime, timezone
-    try:
-        return datetime.fromtimestamp(expiry / 1000, tz=timezone.utc)
-    except (OverflowError, OSError, ValueError):
-        return None
+    """When this login stops renewing itself.
+
+    After compliance/5-no-token-storage, Claude expiry comes from ``seat["auth"]["login_expires_at"]``
+    (set by ``claudeauth.status``), not from credential bytes.  Codex's auth file states no refresh
+    expiry.  This function always returns None; expiry propagation happens in refresh()/refresh_live().
+    """
+    return None
 
 
 @dataclass(frozen=True)
@@ -430,87 +391,18 @@ def classify_signin(tool: str, blobs, at=None) -> SignIn:
     return SignIn(True)
 
 
-def claude_login_present(blob: str | None) -> bool:
-    """The two-token shape required by the snapshot restore safety checks."""
-    try:
-        oauth = json.loads(blob)["claudeAiOauth"]
-    except (TypeError, ValueError, KeyError):
-        return False
-    return isinstance(oauth, dict) and all(
-        isinstance(oauth.get(k), str) and oauth[k] for k in ("accessToken", "refreshToken"))
-
-
-def claude_login_wiped(blob: str | None) -> bool:
-    """Claude's own verdict on the bytes it held: after an invalid_grant it blanks the tokens in
-    place (refreshToken "", expiresAt 0) — so whatever it last had there is known dead."""
-    try:
-        return json.loads(blob)["claudeAiOauth"]["refreshToken"] == ""
-    except (TypeError, ValueError, KeyError):
-        return False
-
-
-def claude_launch_login(current: str | None, read_snapshot: Callable[[], str | None],
-                        last: str | None, at=None) -> tuple[str, str] | None:
-    """Which login a launch on a seeded Claude home would run on: ``("home", current)``,
-    ``("snapshot", snapshot)`` when the launcher would reinstall the seat's snapshot, or None when
-    it has nothing it may use. ``current`` is the home item's bytes, ``last`` the last copy this
-    process saw there; the snapshot is read only when the home item is not a usable login.
-
-    Claude rotates refresh tokens, so a snapshot taken before the child last refreshed carries a
-    consumed refresh token, and installing it would end in another invalid_grant — after which
-    Claude blanks the item for every process sharing it. Hence the home item always wins when it is
-    a login, and a snapshot is offered only when it is not older (by ``expiresAt``) than the last
-    login seen in that home; when Claude itself wiped the item it must be strictly newer, since
-    the bytes Claude last held there are the ones it just proved dead.
-
-    plan_claude_login acts on this, and the sign-in verdict reports it, so a seat reads signed in
-    exactly when a launch on it would get a login."""
-    if login_usable("claude", current, at):
-        return "home", current
-    snapshot = read_snapshot()
-    if not claude_login_present(snapshot):
-        return None
-    from . import claudesync
-    last = last if claude_login_present(last) else None
-    wiped = claude_login_wiped(current)
-    if last is not None and last != snapshot:
-        mine, theirs = claudesync.expiry(snapshot), claudesync.expiry(last)
-        if mine is None or theirs is None or mine < theirs or (wiped and mine == theirs):
-            return None
-    elif wiped:
-        return None   # Claude blanked exactly these bytes (or ones we never saw): nothing fresher
-    return "snapshot", snapshot
-
 
 def _signin_for(ctx, tool: str, email: str, blob: str | None,
                 at=None) -> tuple[SignIn, str | None, str | None]:
-    """Classify a seat from the blob a poll already read. Returns the verdict, a digest of every
-    credential it read (so a later poll can tell whether anything changed), and the blob a usage
-    fetch must send: the login the verdict rests on, which need not be ``blob``.
+    """Classify a seat from the blob a poll already read (Codex only after step 5).
 
-    A seeded Claude home is signed in exactly when a launch there would get a login that is still
-    usable (``claude_launch_login``). Elsewhere the snapshot is consulted only when ``blob`` is
-    unusable (a usable snapshot means the launcher can still put the login back). A credential
-    that cannot be read raises KeychainError: that proves nothing, so the caller keeps the stored
-    verdict and writes nothing."""
+    Claude sign-in comes from seat["auth"] (claudeauth.status); refresh() and refresh_live()
+    bypass this function for Claude. This guard handles any stray call sites gracefully.
+    """
     at = at or now()
-    if tool == "claude" and ctx.claude_home(email).exists():
-        from . import claudesync
-        if (ctx.claude_home(email) / ".acctsw-quarantined").exists():
-            return SignIn(True), _credential_digest(blob), None
-        read = [blob]
-
-        def snapshot() -> str | None:
-            read.append(ctx.snapshot_get(tool, email, strict=True))
-            return read[-1]
-        seen = claudesync.tracker(ctx).seen.get(email)
-        last = seen.blob if seen else None
-        launch = claude_launch_login(blob, snapshot, last, at)
-        login = launch[1] if launch else None
-        verdict = classify_signin(tool, [login], at)
-        digest = (_credential_digest(blob) if len(read) == 1
-                  else _credential_digest(json.dumps([*read, last])))
-        return verdict, digest, None if verdict.signed_out else login
+    if tool == "claude":
+        # Claude sign-in state is in seat["auth"]; no blob-based classification.
+        return SignIn(False), None, None
     if login_usable(tool, blob, at):
         return classify_signin(tool, [blob], at), _credential_digest(blob), blob
     snapshot = ctx.snapshot_get(tool, email, strict=True)
@@ -518,27 +410,6 @@ def _signin_for(ctx, tool: str, email: str, blob: str | None,
     verdict = classify_signin(tool, blobs, at)
     login = next((b for b in blobs if login_usable(tool, b, at)), None)
     return verdict, _credential_digest(json.dumps(blobs)), login
-
-
-@lru_cache(maxsize=8)
-def _claude_user_agent_for_exe(exe: str | None) -> str:
-    if exe:
-        try:
-            # CLI diagnostics need not be valid UTF-8; a version probe must still be safe.
-            out = subprocess.run([exe, "--version"], capture_output=True, text=True,
-                                 encoding="utf-8", errors="replace", timeout=10)
-            if out.returncode == 0:
-                ver = out.stdout.strip().split()[0]
-                if ver:
-                    return f"claude-code/{ver}"
-        except (subprocess.SubprocessError, OSError):
-            pass
-    return P.CLAUDE_USER_AGENT_FALLBACK
-
-
-def claude_user_agent(claude_bin: str | None = None) -> str:
-    """Return the official CLI User-Agent, caching the version subprocess for this app process."""
-    return _claude_user_agent_for_exe(claude_bin or shutil.which("claude"))
 
 
 # --- defensive normalisers --------------------------------------------------------------------
@@ -810,10 +681,10 @@ FALSE_ALARM_MAX_PCT = 90.0
 
 
 def _seat_blob(ctx, state, tool: str, email: str, *, strict: bool = False) -> str | None:
-    """Freshest credentials that can be proved to belong to the requested seat."""
+    """Freshest credentials that can be proved to belong to the requested seat (Codex only)."""
     if tool == "claude":
-        from . import claudehome
-        return claudehome.load(ctx, email, strict=strict)
+        # Claude credentials live only in each seat's home; we never read them (compliance/5).
+        return None
     snapshot = ctx.snapshot_get(tool, email, strict=strict)
     if state.active(tool) != email:
         return snapshot
@@ -944,6 +815,22 @@ def refresh(ctx, state, tool: str | None = None, *, only: str | None = None,
                     prev_usage, at, min_seconds, active=(state.active(t) == email)):
                 summary[t][email] = "cached"
                 continue
+            if t == "claude":
+                # Claude sign-in state comes from seat["auth"] (claudeauth.status).
+                # No blob reads; no network call.
+                auth = seat.get("auth") or {}
+                logged_in = auth.get("logged_in", True)  # default True before first auth poll
+                expires_at = auth.get("login_expires_at")
+                if logged_in is False:
+                    u = Usage(error="no_token", fetched_at=iso(at))
+                    signin = SignIn(True)
+                    summary[t][email] = store_fetch(state, t, email, u, at=at, signin=signin)
+                else:
+                    signin = SignIn(False, expires_at)
+                    if seat is not None:
+                        seat["signin"] = signin.to_dict()
+                    summary[t][email] = "cached"
+                continue
             try:
                 blob = _seat_blob(ctx, state, t, email, strict=True)
                 signin, digest, login = _signin_for(ctx, t, email, blob, at)
@@ -957,13 +844,6 @@ def refresh(ctx, state, tool: str | None = None, *, only: str | None = None,
                 u = Usage(error="no_token", fetched_at=iso(at))
                 summary[t][email] = store_fetch(state, t, email, u, at=at, blob=login,
                                                 signin=signin, signin_digest=digest)
-                continue
-            if t == "claude":
-                # Claude usage comes from local recordings — no network call.
-                # Update signin state only; leave usage windows/windows unchanged.
-                if seat is not None:
-                    seat["signin"] = signin.to_dict()
-                summary[t][email] = "cached"
                 continue
             if not login:
                 summary[t][email] = "no_creds"
@@ -991,15 +871,10 @@ def _credential_digest(blob: str | None) -> str | None:
 
 def _detached_blob(ctx, state, tool: str, email: str, *, active: bool,
                    strict: bool = False) -> str | None:
-    """Read credentials for a detached fetch without assigning a live login to the wrong seat.
-
-    Codex credentials identify themselves, so a mismatched live mirror falls back to that seat's
-    private home.  Claude's blob carries no identity; its live bytes are usable only when they match
-    the named snapshot.  The bridge reconciles a changed Claude login before reaching this helper.
-    """
+    """Read credentials for a detached fetch without assigning a live login to the wrong seat (Codex only)."""
     if tool == "claude":
-        from . import claudehome
-        return claudehome.load(ctx, email, strict=strict)
+        # Claude credentials live only in each seat's home; we never read them (compliance/5).
+        return None
     snapshot = ctx.snapshot_get(tool, email, strict=strict)
     if not active:
         return snapshot
@@ -1214,7 +1089,7 @@ def refresh_live(ctx, tool: str | None = None, *, only: str | None = None,
     candidates: list[tuple[str, str, str | None, bool]] = []
     at = now()
 
-    # Claude: local signin detection only — no network.
+    # Claude: sign-in state from seat["auth"] (claudeauth.status) — no blob reads, no network.
     if "claude" in tools_requested:
         active_claude = initial.active("claude")
         for email, seat in list(initial.accounts("claude").items()):
@@ -1231,28 +1106,23 @@ def refresh_live(ctx, tool: str | None = None, *, only: str | None = None,
             if (not force or previous.get("error")) and not _due(previous, at, interval, active=active):
                 summary["claude"][email] = "cached"
                 continue
-            try:
-                blob = _detached_blob(ctx, initial, "claude", email, active=active, strict=True)
-                signin, digest, login = _signin_for(ctx, "claude", email, blob, at)
-            except UNREADABLE:
-                summary["claude"][email] = "unreadable"
-                continue
-            if _dead_unchanged(previous, digest, at):
-                summary["claude"][email] = "cached"
-                continue
-            if signin.signed_out:
+            auth = seat.get("auth") or {}
+            logged_in = auth.get("logged_in", True)  # default True before first auth poll
+            expires_at = auth.get("login_expires_at")
+            if logged_in is False:
+                signin = SignIn(True)
                 u = Usage(error="no_token", fetched_at=iso(at))
                 with ctx.locked():
                     state = ctx.load_state()
-                    if state.get_seat("claude", email) is not None:
-                        status = store_fetch(state, "claude", email, u, at=at, blob=login,
-                                             signin=signin, signin_digest=digest)
+                    seat_now = state.get_seat("claude", email)
+                    if seat_now is not None:
+                        status = store_fetch(state, "claude", email, u, at=at, signin=signin)
                         state.save()
                         summary["claude"][email] = status
                     else:
                         summary["claude"][email] = "stale"
             else:
-                # Healthy Claude seat — update signin state only; no network fetch.
+                signin = SignIn(False, expires_at)
                 with ctx.locked():
                     state = ctx.load_state()
                     seat_now = state.get_seat("claude", email)

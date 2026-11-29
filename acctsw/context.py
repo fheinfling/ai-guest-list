@@ -287,11 +287,9 @@ class Context:
             # Treat an old/corrupted snapshot as unavailable rather than ever installing it under
             # its label.  The caller can re-authenticate that seat without harming another one.
             return blob if blob and codex_jwt_matches(email, blob) else None
-        try:
-            return self.keychain.get(self.keychain_service, self.snapshot_key(tool, email),
-                                     strict=strict)
-        except Exception:
-            raise KeychainError("Claude snapshot could not be read") from None
+        # Claude: credential bytes never leave each seat's own home folder.
+        # Keychain access for Claude items is DELETE-ONLY (compliance/5-no-token-storage).
+        return None
 
     def snapshot_set(self, tool: str, email: str, blob: str) -> None:
         if tool == "codex":
@@ -301,11 +299,7 @@ class Context:
                 )
             from . import codexhome
             codexhome.save(email, blob, codex_home=self._codex_real, root=self._homes_root)
-        else:
-            try:
-                self.keychain.set(self.keychain_service, self.snapshot_key(tool, email), blob)
-            except Exception:
-                raise KeychainError("Claude snapshot could not be saved") from None
+        # Claude: no-op — credentials live only in each seat's home, managed by Claude itself.
 
     def snapshot_delete(self, tool: str, email: str) -> bool:
         if tool == "codex":

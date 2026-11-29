@@ -223,12 +223,7 @@ def test_usage_refresh_output(isolated, monkeypatch, capsys, tool, as_json):
     state.upsert_seat("claude", "claude@example.com")
     state.set_limited_until("codex", "resting@example.com", "2099-01-01T00:00:00Z")
     state.save()
-    agents, refreshed = [], []
-
-    def user_agent(binary):
-        assert not isolated._store_lock_held()
-        agents.append(binary)
-        return "claude-code/fake"
+    refreshed = []
 
     def refresh(ctx, current, **kwargs):
         assert ctx is isolated and ctx._store_lock_held()
@@ -237,7 +232,6 @@ def test_usage_refresh_output(isolated, monkeypatch, capsys, tool, as_json):
             "windows": {"5h": {"used_pct": 12.6}, "weekly": {"used_pct": 42}}})
         return {"updated": 1}
 
-    monkeypatch.setattr(usage, "claude_user_agent", user_agent)
     monkeypatch.setattr(usage, "refresh", refresh)
     args = ["usage", "refresh"]
     if tool:
@@ -245,9 +239,8 @@ def test_usage_refresh_output(isolated, monkeypatch, capsys, tool, as_json):
     if as_json:
         args += ["--json"]
     assert cli.main(args) == cli.EXIT_OK
-    assert agents == ([] if tool == "codex" else [isolated.claude_bin])
-    assert refreshed == [{"tool": tool, "user_agent": (
-        cli.P.CLAUDE_USER_AGENT_FALLBACK if tool == "codex" else "claude-code/fake")}]
+    # compliance/5-no-token-storage: Claude no longer uses network UA; user_agent is always None.
+    assert refreshed == [{"tool": tool, "user_agent": None}]
     out = capsys.readouterr().out
     if as_json:
         result = json.loads(out)

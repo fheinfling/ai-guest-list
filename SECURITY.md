@@ -19,7 +19,7 @@ We'll acknowledge within a few days and work with you on a fix and coordinated d
 
 In scope:
 - Credential & seat-home handling (`acctsw/keychain.py`, `acctsw/credlocations.py`,
-  `acctsw/codexhome.py`, `acctsw/claudehome.py`, `acctsw/claudesync.py`, `acctsw/authflows.py`,
+  `acctsw/codexhome.py`, `acctsw/claudehome.py`, `acctsw/claudeseat.py`, `acctsw/claudemigrate.py`, `acctsw/authflows.py`,
   `acctsw/switch.py`) — exposure/leakage of Keychain blobs or OAuth tokens (logs, temp files,
   `argv`, world-readable files), cross-seat home contamination, or clobbering/revoking a live login.
 - API-key seats & secret containment (`acctsw/keyseats.py`, `acctsw/keyhome.py`,

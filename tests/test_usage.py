@@ -255,10 +255,6 @@ def test_fingerprint_falls_back_to_account_id_without_user_claim():
            U.account_fingerprint("codex", make_codex_blob("a+alias@x.com", account_id="Z"))
 
 
-def test_claude_token():
-    assert U.claude_token(make_claude_blob()) == "x"
-    assert U.claude_token("not json") is None
-
 
 def test_refresh_backfills_account_id(ctx):
     """A usage poll self-heals the account fingerprint for a seat that predates the feature."""
@@ -1159,27 +1155,6 @@ def test_refresh_does_not_rotate_token_on_401(ctx):
     assert ctx.cred["codex"].get_live() == before          # live creds untouched
     assert state.get_seat("codex", "a@x.com")["usage"]["error"] == "unauthorized"
 
-
-def test_claude_user_agent_fallback(monkeypatch):
-    import acctsw.usage as um
-    monkeypatch.setattr(um.shutil, "which", lambda _: None)
-    assert U.claude_user_agent(None) == P.CLAUDE_USER_AGENT_FALLBACK
-
-
-def test_claude_user_agent_caches_version_subprocess(monkeypatch):
-    import acctsw.usage as um
-    um._claude_user_agent_for_exe.cache_clear()
-    calls = []
-
-    class Result:
-        returncode = 0
-        stdout = "9.9.1 (Claude Code)\n"
-
-    monkeypatch.setattr(um.subprocess, "run", lambda *args, **kwargs: calls.append(args) or Result())
-    assert U.claude_user_agent("/fake/claude") == "claude-code/9.9.1"
-    assert U.claude_user_agent("/fake/claude") == "claude-code/9.9.1"
-    assert len(calls) == 1
-    um._claude_user_agent_for_exe.cache_clear()
 
 
 @pytest.mark.parametrize("duration", [None, "unknown", True, 0, -1, float("inf")])

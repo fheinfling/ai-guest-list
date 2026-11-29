@@ -2,11 +2,9 @@
 import json
 import os
 from datetime import timedelta
-from contextlib import contextmanager
-
 import pytest
 
-from acctsw import bridge, claudehome, codexhome, identity, launcher as L
+from acctsw import bridge, claudehome, codexhome, launcher as L
 from acctsw.state import State
 from acctsw.switch import switch
 from acctsw.util import iso, now
@@ -83,7 +81,6 @@ def test_non_session_prepares_an_unmigrated_active_home(ctx, monkeypatch):
         assert (home / "projects").is_symlink()
         assert json.loads((home / ".claude.json").read_text())["oauthAccount"] == {
             "emailAddress": "a@test"}
-        assert ctx.claude_cred("a@test").get_live() == ctx.snapshot_get("claude", "a@test")
     monkeypatch.setattr(L.os, "execvpe", execute)
     def unexpected(*a, **kw):
         pytest.fail("non-session invocation entered supervision")
@@ -199,34 +196,6 @@ def test_live_fork_does_not_offer_a_paid_handoff(ctx, monkeypatch):
                  get=usage_get(reset, tool="claude"), price_get=unexpected) == 0
     assert not handoff.pending(ctx)
 
-
-def test_manual_switch_prepares_home_before_lock(ctx, monkeypatch):
-    # Step 4: identity probes removed from switch; claudehome.prepare() runs before the lock.
-    setup(ctx)
-    held = False
-    locked = ctx.locked
-    prepare_calls = []
-    @contextmanager
-    def track_lock():
-        nonlocal held
-        with locked():
-            held = True
-            try:
-                yield
-            finally:
-                held = False
-    monkeypatch.setattr(ctx, "locked", track_lock)
-    from acctsw import claudehome
-    orig_prepare = claudehome.prepare
-    def spy_prepare(c, email):
-        assert not held, "prepare must run before the lock"
-        prepare_calls.append(email)
-        return orig_prepare(c, email)
-    monkeypatch.setattr(claudehome, "prepare", spy_prepare)
-    result = bridge.handle(ctx, {"action": "switch", "tool": "claude", "email": "b@test"})
-    assert result["ok"], result
-    assert "b@test" in prepare_calls
-    assert ctx.load_state().active("claude") == "b@test"
 
 
 def test_hop_persists_active_floor_and_timestamp_in_one_save(ctx, monkeypatch):

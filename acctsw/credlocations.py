@@ -132,16 +132,8 @@ class ClaudeCredLocation:
         decoded = _decode(stored)
         if decoded == stored or not _is_json(decoded):
             return stored  # not ours to reinterpret
-        if _encode(decoded) != stored:
-            return decoded  # e.g. `security` printing multi-line JSON as hex: readable, not ours
-        # Builds up to 1.2.0 wrote this item base64-encoded like our own snapshots. Claude Code
-        # cannot read that and reports "Not logged in", so restore the raw JSON it expects — unless
-        # something rewrote the item since we read it (a fresh login must never lose to old bytes).
-        try:
-            if self.keychain.get_raw(self.service, self.account) == stored:
-                self.keychain.set_raw(self.service, self.account, decoded)
-        except KeychainError:
-            pass  # a reader must not fail; the next read retries the repair
+        # Base64 encoding from builds ≤ 1.2.0 is now cleaned up by claudemigrate; just return
+        # the decoded bytes if readable without touching the Keychain.
         return decoded
 
     def set_live(self, blob: str) -> None:
@@ -155,3 +147,15 @@ class ClaudeCredLocation:
         # Not derivable from the blob (only OAuth tokens + subscriptionType). Email is captured
         # from the OAuth profile endpoint at add-time and stored in state instead.
         return None
+
+
+def live_email(ctx, tool: str) -> str | None:
+    """The email of the account currently signed in for ``tool``, derived from live credentials.
+
+    Codex: decoded from the id_token JWT in ``~/.codex/auth.json``.
+    Claude: always None — Claude identity comes from ``claudeauth.status``, not credential bytes.
+    """
+    if tool == "codex":
+        blob = ctx.cred["codex"].get_live()
+        return ctx.cred["codex"].email_of(blob) if blob else None
+    return None

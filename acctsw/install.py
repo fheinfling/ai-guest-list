@@ -23,7 +23,7 @@ from . import TOOLS, __version__
 from . import accounts as acct
 from . import engine as engine_mod
 from .context import Context
-from .identity import live_email
+from .credlocations import live_email
 from .switch import sync_back
 from .util import atomic_write_text, now, iso, read_text, read_text_lossless, sha256_text, write_json
 
@@ -182,6 +182,9 @@ def install(ctx: Context, *, dry_run: bool = False, register: bool = True,
     pkg_root = pkg_root or Path(__file__).resolve().parent.parent
 
     plan.do("ensure store dirs (0700)", ctx.ensure_dirs)
+    from . import claudemigrate
+    plan.do("move Claude seats to their own sign-ins (no stored tokens)",
+            lambda: claudemigrate.run(ctx))
 
     # 1. factory image of the ORIGINAL live creds (keychain) + non-secret manifest (disk).
     manifest_path = ctx.backup_dir / "manifest.json"
@@ -191,6 +194,12 @@ def install(ctx: Context, *, dry_run: bool = False, register: bool = True,
         manifest = json.loads(read_text(manifest_path))
         manifest.setdefault("entries", {})
     for tool in TOOLS:
+        if tool == "claude":
+            # Claude credentials live only in each seat's home folder (compliance/5-no-token-storage).
+            # There is no stock Keychain item to back up; the factory image concept does not apply.
+            manifest["entries"].setdefault(tool, {"present": False})
+            plan.actions.append("skip factory image for claude: credentials live in seat homes")
+            continue
         # The Keychain factory image is authoritative — guard on it (not just the manifest) so a
         # lost/corrupt manifest can't cause us to overwrite the irreplaceable original.
         existing = ctx.keychain.get(ctx.keychain_service, _backup_account(tool))

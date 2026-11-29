@@ -552,7 +552,11 @@ def test_ineligible_recovery_never_posts(ctx, monkeypatch, case):
     result = usage.refresh_live(ctx, tool, force=True, post=no_post, get=get, user_agent="test")
     assert result[tool][email] == ("cached" if tool == "claude" else "ok")
     assert gets == ([] if tool == "claude" else [True])
-    assert ctx.snapshot_get(tool, email) == blob
+    # compliance/5: Claude credentials live in per-home keychain items; snapshot_get returns None.
+    if tool == "claude":
+        assert ctx.claude_cred(email).get_live() == blob
+    else:
+        assert ctx.snapshot_get(tool, email) == blob
     assert not ctx.load_state().get_seat(tool, email).get("auth_error")
 
 
