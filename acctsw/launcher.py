@@ -2702,6 +2702,7 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 "blocked": False,             # a confirmed limit could not be acted on (yet)
                 "blocked_until": 0.0,         # monotonic: suppress re-deciding an unlandable limit
                 "gui_switch_notified": False,
+                "pending_click": None,        # a Claude seat clicked while busy: taken once quiet
                 "healthy_at": None,           # monotonic of the last structured "still has headroom"
                 "last_structured": None,      # last structured limit signal (post-exit evidence)
                 "last_output": time.monotonic(),   # the child's last PTY output (handover waits)
@@ -2722,6 +2723,16 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 writes are atomic temp+os.replace, so a reader never sees a torn file).
                 """
                 nonlocal seen_manual_switch
+                # A click that arrived while Claude was busy waits here until the child is
+                # quiet, as long as the user hasn't picked something else since.
+                waiting = tick["pending_click"]
+                if waiting is not None and _quiet():
+                    tick["pending_click"] = None
+                    snap = ctx.load_state()
+                    if (waiting != running_seat() and snap.active(tool) == waiting
+                            and snap.get_seat(tool, waiting) is not None):
+                        if _take_choice(waiting, frm=running_seat(), reason="manual"):
+                            return True
                 try:
                     m = os.stat(ctx.state_file).st_mtime_ns
                 except OSError:
@@ -2790,9 +2801,9 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                     if not _seat_usable(target, frm=frm):
                         return False   # it rested or signed out since: nothing to take
                 if reason == "manual" and tool == "claude" and not _quiet():
-                    if not tick["gui_switch_notified"]:
-                        tick["gui_switch_notified"] = True
-                        notify(f"{tool} is busy — your new seat applies to the next session")
+                    if tick["pending_click"] != target:
+                        notify(f"{tool} is busy — it moves to the new seat once it's idle")
+                    tick["pending_click"] = target
                     return False
                 exec_why = _exec_blocker()
                 if exec_why:

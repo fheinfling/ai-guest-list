@@ -490,3 +490,41 @@ def test_continue_session_is_pinned_before_later_tabs_append_after_exit(ctx, mon
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", ["--continue"], spawn=spawn, get=get) == 0
     assert len(calls) == 2
+
+
+def test_click_while_claude_is_busy_waits_for_quiet_then_resumes_without_continue(ctx, monkeypatch):
+    """A click must not be dropped while Claude works: it waits for a quiet child, then restarts
+    on the clicked seat and resumes — without the automatic "continue" that limit hops send."""
+    setup(ctx)
+    monkeypatch.setattr(L, "HANDOVER_QUIET_S", 3600.0)   # child counts as busy
+    root = ctx._claude_real / "projects" / "p"
+    root.mkdir(parents=True)
+    messages = []
+    calls = []
+
+    def click():
+        with ctx.locked():
+            switch(ctx, ctx.load_state(), "claude", "b@test", manual=True)
+
+    def spawn(argv, output, on_tick=None, *, env=None):
+        calls.append(argv)
+        if len(calls) == 1:
+            (root / "ours.jsonl").write_text(
+                json.dumps({"sessionId": "our-id", "cwd": os.getcwd()}) + "\n")
+            click()
+            assert not on_tick()            # busy: the click waits instead of stopping
+            assert not on_tick()            # still busy: still waiting, not re-notified
+            monkeypatch.setattr(L, "HANDOVER_QUIET_S", 0.0)
+            os.utime(root / "ours.jsonl", (0, 0))
+            assert on_tick()                # quiet now: the waiting click is taken
+            return -15
+        # Resumes the pinned session; a click is not a limit hop, so no "continue" is sent.
+        assert argv[:2] == ["claude", "--resume"] and len(argv) == 3
+        assert L.AUTO_CONTINUE_PROMPT not in argv
+        assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
+        return 0
+
+    get = lambda *a: (200, claude_ok_body(five=10))
+    assert L.run(ctx, "claude", [], spawn=spawn, get=get, notify=messages.append) == 0
+    assert len(calls) == 2
+    assert sum("once it's idle" in m for m in messages) == 1

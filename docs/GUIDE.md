@@ -41,19 +41,19 @@ connect through the official tools.
   resume the conversation on that seat. A resting seat can be chosen too; its limit applies at
   once, and the row says when it resets. Manual switching works even with auto-switch off. After updating,
   restart existing terminal launchers once so they load the new switching behavior.
-- **Claude keeps running while it switches.** A supervised Claude session moves to the next seat
-  *in place* — no restart, no resume — when its seat hits a limit or you pick another seat. A small
-  per-session local proxy (with a per-session certificate trusted only by that session) swaps the
-  seat behind the conversation; Claude Code keeps talking to `api.anthropic.com`, so admin policies
-  and features work as before. If anything about it doesn't work, it falls back to the restart
-  switch. In-place switching is always enabled for eligible sessions.
+- **Claude picks up where it stopped.** When a supervised Claude session's seat hits a limit (or
+  its login dies), the session restarts in the same terminal on the next seat with
+  `claude --resume`, and the launcher sends one **continue** prompt so the interrupted work goes on
+  by itself. Picking another seat by hand restarts and resumes the same way, without the prompt; if
+  Claude is busy at that moment, the move waits until the session has been quiet for 10 seconds.
+  Claude Code talks to Anthropic directly — the app never sits between it and the API.
 - **Work and personal stay apart unless you say so.** Moving a session between a business seat
   (Team/Enterprise) and a personal one (Pro/Max/Plus) asks first — **switch now** or **not now** —
   every time, unless you turn on **switch automatically between business and personal seats**.
-  Cross-tier hops (e.g. Max ↔ Team) use in-place switching without a separate plan-tier question.
+  Cross-tier hops (e.g. Max ↔ Team) need no separate plan-tier question.
 - **Parked seats stay ready.** Shortly before a parked Claude seat's sign-in token lapses, the app
   lets Claude Code renew it (`claude mcp list` in that seat's home — no model call), so the seat can
-  take over in place at any time. Parked-seat renewal is always enabled.
+  take over at any time. Parked-seat renewal is always enabled.
 - **Stays put while a seat works.** It keeps the current seat until that seat runs out, then moves
   to the next available one. If all seats are resting, it picks the one that unlocks soonest.
 - **Non-destructive & reversible.** A factory-image backup makes uninstall a clean restore.
@@ -124,7 +124,7 @@ connect through the official tools.
   and confirmation is on by default. One switch stops every paid session. See [below](#bring-your-own-key).
 - **Few settings** — auto-switch, supervise terminals, restart the Codex app, switching between
   business and personal seats without asking, update claude & codex, and the two paid-key switches.
-  Everything else (idle restarts, in-place switching, keeping parked seats signed in) is always on.
+  Everything else (idle restarts, keeping parked seats signed in) is always on.
 - **Version & build** shown at the bottom of the settings view.
 
 ## Bring your own key
