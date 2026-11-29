@@ -55,8 +55,8 @@
 
   {"label": "polling (launcher path): a signed-out seat is fetched anyway",
    "file": "acctsw/usage.py",
-   "old": "            if signin.signed_out:\n                u = Usage(error=\"no_token\", fetched_at=iso(at))\n            elif not login:",
-   "new": "            if not login:",
+   "old": "            if signin.signed_out:\n                u = Usage(error=\"no_token\", fetched_at=iso(at))\n                summary[t][email] = store_fetch(state, t, email, u, at=at, blob=login,\n                                                signin=signin, signin_digest=digest)\n                continue\n            if t == \"claude\":",
+   "new": "            if t == \"claude\":",
    "test": ["tests/test_signin.py::test_launcher_refresh_classifies_and_gates_the_same_way"]},
 
   {"label": "polling: identical dead bytes are re-polled every tick",

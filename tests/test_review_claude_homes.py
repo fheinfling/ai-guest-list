@@ -10,6 +10,7 @@ from acctsw import bridge, claudehome, codexhome, identity, launcher as L
 from acctsw.state import State
 from acctsw.switch import switch
 from acctsw.util import iso, now
+from tests.conftest import strip_settings_arg, write_claude_recording
 from tests.test_claude_homes_integration import setup
 from tests.test_claudehome import seed
 from tests.test_usage import claude_ok_body
@@ -124,10 +125,11 @@ def test_actual_sessions_still_get_an_id(ctx, args):
     calls = []
     def spawn(argv, output, on_tick=None, *, env=None):
         calls.append(argv)
-        assert argv[1] == "--session-id"
+        _argv = strip_settings_arg(argv)
+        assert _argv[1] == "--session-id"
         from uuid import UUID
-        UUID(argv[2])
-        assert argv[3:] == args
+        UUID(_argv[2])
+        assert _argv[3:] == args
         return 0
     assert L.run(ctx, "claude", args, spawn=spawn, get=lambda *a: (0, "")) == 0
     assert len(calls) == 1
@@ -140,10 +142,11 @@ def test_fork_flag_without_resume_preserves_fresh_session_and_can_hop(ctx):
     def spawn(argv, output, on_tick=None, *, env=None):
         calls.append(argv)
         if len(calls) == 1:
-            assert argv == ["claude", *args]
+            assert strip_settings_arg(argv) == ["claude", *args]
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", "fresh", "continue"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", "fresh", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", args, spawn=spawn, get=get) == 0
@@ -163,10 +166,11 @@ def test_fork_resume_never_hops_to_parent(ctx, resume, transcripts):
     def spawn(argv, output, on_tick=None, *, env=None):
         calls.append(argv)
         if len(calls) == 1:
-            assert argv == ["claude", *resume, "--fork-session"]
+            assert strip_settings_arg(argv) == ["claude", *resume, "--fork-session"]
             for name in transcripts:
                 (root / f"{name}.jsonl").write_text(json.dumps(
                     {"sessionId": name, "cwd": os.getcwd()}) + "\n")
+            write_claude_recording(ctx, "a@test")  # confirm limit so probe reaches _capture_claude_resume
             assert not output(b"5-hour limit reached\n")
             return 0
         pytest.fail("forked resume must not hop")
@@ -240,6 +244,7 @@ def test_hop_persists_active_floor_and_timestamp_in_one_save(ctx, monkeypatch):
         nonlocal tracking
         calls.append(argv)
         if len(calls) == 1:
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n")
             tracking = True
             return 1

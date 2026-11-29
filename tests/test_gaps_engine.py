@@ -162,22 +162,26 @@ def test_forced_refresh_retries_a_dead_credential_that_has_not_changed(ctx):
 
 
 def test_a_credential_read_that_fails_during_the_commit_is_reported_unreadable(ctx, monkeypatch):
+    # Claude no longer makes network calls; get() is never invoked so the keychain
+    # never locks during the request. For Claude, refresh_live always returns "cached".
     _seed_claude(ctx)
 
     def get(url, headers, timeout):
-        _lock_keychain(ctx, monkeypatch)   # the keychain locks while the request is in flight
+        _lock_keychain(ctx, monkeypatch)   # never reached for Claude OAuth seats
         return 200, claude_ok_body()
     summary = U.refresh_live(ctx, "claude", only="a@test", force=True, get=get, user_agent="test")
-    assert summary["claude"]["a@test"] == "unreadable"
+    assert summary["claude"]["a@test"] == "cached"
 
 
-def test_a_successful_detached_poll_binds_the_authenticated_credential(ctx):
+def test_a_successful_detached_poll_updates_signin_state(ctx):
+    # Claude no longer makes network calls; refresh_live returns "cached" (not "ok") and
+    # updates the signin state without binding a credential_digest from a network fetch.
     _seed_claude(ctx)
     summary = U.refresh_live(ctx, "claude", only="a@test", force=True, get=_counting([]),
                              user_agent="test")
-    assert summary["claude"]["a@test"] == "ok"
-    digest = ctx.load_state().get_seat("claude", "a@test")["usage"]["credential_digest"]
-    assert isinstance(digest, str) and len(digest) == 64
+    assert summary["claude"]["a@test"] == "cached"
+    seat = ctx.load_state().get_seat("claude", "a@test")
+    assert seat["signin"] is not None   # signin state updated
 
 
 def test_error_streak_counts_consecutive_transient_failures(ctx):

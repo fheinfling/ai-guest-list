@@ -68,7 +68,11 @@ connect through the official tools.
   that shows "Not logged in · Please run /login" gets its seat's verified login back and resumes on
   the same seat; a seat with no usable login hops like a revoked one.
 - **Live headroom in the bar** — how much of the 5-hour and weekly window each seat has **left**,
-  read from the official usage endpoints, one row per seat with the active ones first. Both
+  one row per seat with the active ones first. Codex seats are read from the official usage
+  endpoint. Claude seats are never polled: while a supervised session runs, the launcher adds a
+  status line to it (yours keeps working; it runs right after) that records the numbers Claude Code
+  itself reports. A parked Claude seat shows its last known reading, marked `~` once it is a few
+  minutes old, and a seat that never ran a session says so. Both
   windows stay visible: a missing reading shows a dash and a stale one a `~`, never a zero, and the
   popover only raises an alert when there is something to do (sign in, check a subscription). Active seats
   refresh every 30 seconds while the popover is open; background and parked-seat refreshes run

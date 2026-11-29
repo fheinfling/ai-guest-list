@@ -548,9 +548,10 @@ def test_ineligible_recovery_never_posts(ctx, monkeypatch, case):
 
     # Force makes even a recently polled seat eligible for GET, but must never bypass the
     # independent refresh-token cadence. Every case therefore reaches job eligibility.
+    # Claude OAuth seats return "cached" (no network call); Codex returns "ok".
     result = usage.refresh_live(ctx, tool, force=True, post=no_post, get=get, user_agent="test")
-    assert result[tool][email] == "ok"
-    assert gets == [True]
+    assert result[tool][email] == ("cached" if tool == "claude" else "ok")
+    assert gets == ([] if tool == "claude" else [True])
     assert ctx.snapshot_get(tool, email) == blob
     assert not ctx.load_state().get_seat(tool, email).get("auth_error")
 

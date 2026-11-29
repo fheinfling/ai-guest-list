@@ -271,8 +271,8 @@ def test_usage_reads_current_home_tokens_for_active_and_parked_seats(ctx, homes)
         return 200, claude_ok_body()
     result = usage.refresh_live(ctx, "claude", force=True, get=get, user_agent="test",
                                 post=lambda *a: pytest.fail("acctsw must never refresh Claude"))
-    assert result == {"claude": {"a@test": "ok", "b@test": "ok"}}
-    assert set(seen) == {"Bearer a-rotated", "Bearer b-rotated"}
+    assert result == {"claude": {"a@test": "cached", "b@test": "cached"}}
+    assert seen == []   # no network calls for OAuth Claude seats
     assert usage._seat_blob(ctx, state, "claude", "a@test") == ctx.claude_cred("a@test").get_live()
 
 

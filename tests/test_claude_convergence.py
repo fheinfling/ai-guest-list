@@ -7,6 +7,7 @@ import pytest
 from acctsw import accounts, bridge, claudehome, identity, launcher, usage
 from acctsw.errors import CredentialIdentityMismatch, MissingSnapshot
 from acctsw.keychain import KeychainError
+from tests.conftest import strip_settings_arg, write_claude_recording
 
 A, B = 'seat-a@example.test', 'seat-b@example.test'
 
@@ -647,6 +648,7 @@ def test_each_returning_child_retries_its_pending_owner_verification(ctx, profil
             state.set_limited_until('claude',A,None)
             state.save()
         if len(phase)<3:
+            write_claude_recording(ctx, A if len(phase)==1 else B)
             assert output(b'5-hour limit reached\n')
             return 1
         profile[0]['fake-pending-a'] = A
@@ -681,6 +683,7 @@ def test_supervised_hop_never_profiles_stock_under_the_store_lock(ctx, profile, 
         launches.append(env['CLAUDE_CONFIG_DIR'])
         if not cold_start and len(launches)==1:
             ctx.cred['claude'].set_live(fresh_b)
+            write_claude_recording(ctx, A)
             assert output(b'5-hour limit reached\n')
             return 1
         assert ctx.claude_cred(B).get_live() == fresh_b
@@ -922,7 +925,7 @@ def test_equals_short_resume_is_forwarded_without_a_new_session_id(ctx, profile)
     seat(ctx,profile)
     sync(ctx)
     def spawn(argv,*_a,**_kw):
-        assert argv==['claude','-r=fake-thread']
+        assert strip_settings_arg(argv)==['claude','-r=fake-thread']
         return 0
     assert launcher.run(ctx,'claude',['-r=fake-thread'],spawn=spawn)==0
 

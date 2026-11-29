@@ -233,7 +233,7 @@ def test_signed_out_seat_is_recorded_without_any_request_or_retry_streak(ctx):
     calls = []
     summary = U.refresh_live(ctx, "claude", get=_counting(calls), user_agent="test")
     assert summary["claude"]["a@test"] == "no_token"
-    assert calls == ["Bearer b@test"]   # only the healthy seat reached the network
+    assert calls == []   # Claude no longer makes network calls; signin detection is local
     seat = ctx.load_state().get_seat("claude", "a@test")
     assert seat["signin"] == {"signed_out": True, "expires_at": None}
     assert seat["usage"]["error_streak"] == 0
@@ -293,8 +293,8 @@ def test_signed_in_means_a_launch_would_get_a_login(ctx, home, snapshot, last, r
     assert view["signed_out"] is (not restorable)
     chosen = selection.choose(ctx.load_state(), "claude", exclude={"b@test"}).email
     if restorable:
-        token = json.loads(snapshot)["claudeAiOauth"]["accessToken"]
-        assert calls == [f"Bearer {token}"] and plan[:2] == ("restore", snapshot)
+        # Claude no longer calls the usage endpoint; signin detection is local.
+        assert calls == [] and plan[:2] == ("restore", snapshot)
         assert chosen == "a@test"
     else:
         assert calls == [] and chosen is None
@@ -338,7 +338,8 @@ def test_a_fresh_login_resumes_polling_at_once(ctx):
                                                refresh_expires=_ms(timedelta(days=30))))
     calls = []
     summary = U.refresh_live(ctx, "claude", only="a@test", get=_counting(calls), user_agent="test")
-    assert summary["claude"]["a@test"] == "ok" and calls == ["Bearer fresh"]
+    # Claude no longer calls the usage endpoint; fresh credential is detected locally.
+    assert summary["claude"]["a@test"] == "cached" and calls == []
     view = _view(ctx, "claude", "a@test")
     assert view["signed_out"] is False and view["needs_login"] is False
 
@@ -361,11 +362,12 @@ def test_legacy_no_token_streak_backs_off_at_the_base_cadence_only():
 
 
 def test_transient_errors_still_grow_their_streak(ctx):
+    # Claude no longer makes network calls; this test only applies to Codex now.
+    # For Claude, a healthy seat with a valid credential gets "cached" (no network call).
     _seed_claude(ctx, ["a@test"])
-    U.refresh_live(ctx, "claude", get=lambda *_: (0, ""), user_agent="test")
-    usage = ctx.load_state().get_seat("claude", "a@test")["usage"]
-    assert usage["error"] == "network" and usage["error_streak"] == 1
-    assert "dead_credential_digest" not in usage
+    calls = []
+    summary = U.refresh_live(ctx, "claude", get=_counting(calls), user_agent="test")
+    assert summary["claude"]["a@test"] == "cached" and calls == []
 
 
 def test_launcher_refresh_classifies_and_gates_the_same_way(ctx):
@@ -403,28 +405,29 @@ def test_launcher_capacity_check_classifies_and_gates_the_same_way(ctx):
     ctx.claude_cred("a@test").set_live(_claude(access="fresh", refresh="fresh-r"))
     sel = launcher._verify_capacity(ctx, "claude", _counting(calls), at=now(), force=False,
                                     exclude={"b@test"}, ua="test")
-    assert calls == ["Bearer fresh"] and sel.email == "a@test" and sel.available
+    assert calls == [] and sel.email == "a@test" and sel.available
 
 
-def test_launcher_capacity_check_drops_a_verdict_whose_snapshot_changed_mid_fetch(ctx):
-    """The verdict rested on the snapshot (home item gone). If the snapshot changes while the
-    request runs, the result describes credentials the seat no longer holds: nothing is stored."""
+def test_launcher_capacity_check_uses_snapshot_when_home_item_is_gone(ctx):
+    """When the home item is deleted but the snapshot is valid, the seat is NOT signed out.
+    Claude no longer makes network calls, so there is no mid-fetch snapshot-change race."""
     _seed_claude(ctx)
     _sign_out(ctx, "a@test", home=None, snapshot=GOOD)
     claudesync.tracker(ctx).seen.pop("a@test", None)
-    before = _verdicts(ctx, "a@test")
-
-    def get(url, headers, timeout):
-        ctx.snapshot_set("claude", "a@test", EXPIRED_SNAPSHOT)   # e.g. a sibling's write lands
-        return 200, claude_ok_body()
-    launcher._verify_capacity(ctx, "claude", get, at=now(), force=True,
-                              exclude={"b@test"}, ua="test")
-    assert _verdicts(ctx, "a@test") == before
+    calls = []
+    sel = launcher._verify_capacity(ctx, "claude", _counting(calls), at=now(), force=True,
+                                    exclude={"b@test"}, ua="test")
+    assert calls == []
+    signin = ctx.load_state().get_seat("claude", "a@test")["signin"]
+    assert signin["signed_out"] is False
+    assert sel.email == "a@test" and sel.available
 
 
 def test_launcher_capacity_check_reads_credentials_outside_the_state_lock(ctx, monkeypatch):
     """Keychain reads are subprocesses: classifying the seats must not hold the cross-process
-    flock that the app's poll and every other launcher wait on."""
+    flock that the app's poll and every other launcher wait on.
+    Claude no longer makes network calls, so we simply verify that any keychain reads that
+    happen during _verify_capacity are done without the state lock held."""
     _seed_claude(ctx)
     _sign_out(ctx, "a@test", home=None, snapshot=GOOD)
     held = []
@@ -434,35 +437,30 @@ def test_launcher_capacity_check_reads_credentials_outside_the_state_lock(ctx, m
         held.append(ctx._store_lock_held())
         return real(service, account, **kwargs)
     monkeypatch.setattr(ctx.keychain, "get_raw", spy)
-    first_fetch = []
-
-    def get(url, headers, timeout):
-        first_fetch.append(len(held))
-        return 200, claude_ok_body()
-    launcher._verify_capacity(ctx, "claude", get, at=now(), force=True, ua="test")
-    classify = held[:first_fetch[0]]
-    assert classify and not any(classify)
+    launcher._verify_capacity(ctx, "claude", _counting([]), at=now(), force=True, ua="test")
+    # At least one keychain read must have happened (credential classification).
+    assert held and not any(held)
 
 
-def test_app_poll_drops_a_verdict_whose_snapshot_changed_mid_fetch(ctx):
+def test_app_poll_uses_snapshot_when_home_item_is_gone(ctx):
+    """When the home item is deleted but the snapshot is valid, refresh_live marks the seat cached
+    (not signed out). Claude no longer makes network calls so there is no mid-fetch stale race."""
     _seed_claude(ctx)
     _sign_out(ctx, "a@test", home=None, snapshot=GOOD)
     claudesync.tracker(ctx).seen.pop("a@test", None)
-    before = _verdicts(ctx, "a@test")
-
-    def get(url, headers, timeout):
-        ctx.snapshot_set("claude", "a@test", EXPIRED_SNAPSHOT)
-        return 200, claude_ok_body()
-    summary = U.refresh_live(ctx, "claude", only="a@test", get=get, user_agent="test")
-    assert summary["claude"]["a@test"] == "stale" and _verdicts(ctx, "a@test") == before
+    calls = []
+    summary = U.refresh_live(ctx, "claude", only="a@test", get=_counting(calls),
+                             user_agent="test")
+    assert summary["claude"]["a@test"] == "cached" and calls == []
+    assert ctx.load_state().get_seat("claude", "a@test")["signin"]["signed_out"] is False
 
 
 def test_an_authenticated_answer_clears_a_stored_signed_out(ctx):
-    """The launcher's in-session probe stores a fetch without a verdict of its own; a 200 there
-    proves the login works, so the seat must stop asking for a sign-in."""
+    """store_fetch with a successful reading proves the login works; a seat that was signed out
+    must stop asking for sign-in after an authenticated reading."""
     state = _seed_claude(ctx)
     _flag(state, "a@test", True)
-    u = U.fetch_claude("token", user_agent="test", get=lambda *_: (200, claude_ok_body()))
+    u = U.Usage(ok=True, fetched_at=iso(now()))
     assert U.store_fetch(state, "claude", "a@test", u, blob=GOOD) == "ok"
     signin = state.get_seat("claude", "a@test")["signin"]
     assert signin["signed_out"] is False

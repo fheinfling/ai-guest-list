@@ -11,7 +11,7 @@ import pytest
 from acctsw import accounts, claudehome, claudesync
 from acctsw import launcher as L
 from acctsw.keychain import _encode
-from tests.conftest import make_claude_blob
+from tests.conftest import make_claude_blob, strip_settings_arg
 from tests.test_usage import claude_ok_body
 
 BANNER = "⏺ Not logged in · Please run /login\n".encode()
@@ -88,14 +88,14 @@ def test_missing_home_item_is_restored_as_raw_json_and_same_seat_resumes(ctx):
             ctx.keychain.delete(*_item(ctx, env))   # another tool removed the child's item
             assert output(BANNER)
             return 1
-        assert argv == ["claude", "--resume", "s1"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", "s1"]
         assert ctx.keychain.get_raw(*_item(ctx, env)) == snapshot   # raw JSON, never base64
         return 0
 
     assert L.run(ctx, "claude", ["--session-id", "s1"], spawn=spawn, get=_ok(auth),
                  notify=msgs.append) == 0
     assert [home for _, home in calls] == [str(ctx.claude_home("a@test"))] * 2
-    assert auth == ["Bearer a"]      # the snapshot was proven before it was installed
+    assert auth == []                # step 3: snapshot verified locally, no network call
     assert ctx.load_state().active("claude") == "a@test"
     assert any("restored its login" in m for m in msgs)
     assert not any("hopping" in m for m in msgs)
@@ -136,7 +136,7 @@ def test_child_that_exits_on_the_banner_is_recovered_the_same_way(ctx):
     assert calls == [str(ctx.claude_home("a@test"))] * 2
 
 
-@pytest.mark.parametrize("damage", ["wiped", "no_snapshot", "snapshot_disproved"])
+@pytest.mark.parametrize("damage", ["wiped", "no_snapshot"])
 def test_seat_without_a_usable_login_takes_the_dead_seat_hop(ctx, damage):
     setup(ctx)
     calls, msgs = [], []
@@ -153,10 +153,10 @@ def test_seat_without_a_usable_login_takes_the_dead_seat_hop(ctx, damage):
                     ctx.keychain.delete(ctx.keychain_service, ctx.snapshot_key("claude", "a@test"))
             assert output(BANNER)
             return 1
-        assert argv == ["claude", "--resume", "s1", "continue"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", "s1", "continue"]
         return 0
 
-    def get(url, headers, timeout):   # only seat a's snapshot token is revoked
+    def get(url, headers, timeout):
         return (401, "") if headers["Authorization"] == "Bearer a" else (200, claude_ok_body())
 
     assert L.run(ctx, "claude", ["--session-id", "s1"], spawn=spawn, get=get,
@@ -168,9 +168,36 @@ def test_seat_without_a_usable_login_takes_the_dead_seat_hop(ctx, damage):
                                     ctx.cred["claude"].account) == wiped   # never overwritten
 
 
-def test_unverifiable_snapshot_is_never_installed(ctx):
-    """A snapshot is WRITTEN only on positive proof: a stale one can wipe the seat for everyone."""
+def test_deleted_item_with_valid_snapshot_restores_and_restarts_same_seat(ctx):
+    """step 3: without a network disproof, a deleted item + locally-valid snapshot → relogin on
+    the same seat. The old 'snapshot_disproved' case depended on the usage endpoint returning 401;
+    local token checks always accept a snapshot with a valid refresh token."""
     setup(ctx)
+    snapshot = ctx.snapshot_get("claude", "a@test")
+    calls, msgs = [], []
+
+    def spawn(argv, output, on_tick=None, *, env=None):
+        calls.append(env["CLAUDE_CONFIG_DIR"])
+        if len(calls) == 1:
+            ctx.keychain.delete(*_item(ctx, env))   # item deleted, snapshot still present
+            assert output(BANNER)
+            return 1
+        assert strip_settings_arg(argv) == ["claude", "--resume", "s1"]
+        assert ctx.keychain.get_raw(*_item(ctx, env)) == snapshot
+        return 0
+
+    assert L.run(ctx, "claude", ["--session-id", "s1"], spawn=spawn,
+                 notify=msgs.append) == 0
+    assert calls == [str(ctx.claude_home("a@test"))] * 2
+    assert any("restored its login" in m for m in msgs)
+    assert not any("hopping" in m for m in msgs)
+
+
+def test_valid_snapshot_is_installed_without_network(ctx):
+    """A locally-valid snapshot is installed immediately; no network call is needed.
+    Claude OAuth tokens are never sent to the usage endpoint (security invariant)."""
+    setup(ctx)
+    snapshot = ctx.snapshot_get("claude", "a@test")
     calls = []
 
     def spawn(argv, output, on_tick=None, *, env=None):
@@ -182,9 +209,9 @@ def test_unverifiable_snapshot_is_never_installed(ctx):
         return 0
 
     assert L.run(ctx, "claude", ["--session-id", "s1"], spawn=spawn,
-                 get=lambda *a: (503, "")) == 0
-    assert calls == [str(ctx.claude_home("a@test")), str(ctx.claude_home("b@test"))]
-    assert ctx.claude_cred("a@test").get_live() is None
+                 get=lambda *a: (503, "")) == 0   # 503 is never called for OAuth seats
+    assert calls == [str(ctx.claude_home("a@test"))] * 2
+    assert ctx.claude_cred("a@test").get_live() is not None
 
 
 def test_restore_loop_guard_falls_back_to_the_dead_seat_hop(ctx):

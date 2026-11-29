@@ -3,13 +3,13 @@ import json
 import os
 from pathlib import Path
 from datetime import timedelta
-from acctsw.util import iso, now
+from acctsw.util import iso, now, parse_iso
 
 import pytest
 
 from acctsw import accounts, identity, launcher as L, usage
 from acctsw.switch import switch
-from tests.conftest import make_claude_blob
+from tests.conftest import make_claude_blob, strip_settings_arg, write_claude_recording
 from tests.test_usage import claude_ok_body
 
 
@@ -72,6 +72,7 @@ def test_two_concurrent_supervisors_and_hop_preserve_each_others_items_and_resum
             assert ctx.claude_cred("b@test").get_live() == original_b
             transcript.parent.mkdir(parents=True, exist_ok=True)
             transcript.write_text(json.dumps({"sessionId": "ours", "cwd": os.getcwd()}) + "\n")
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n"), (messages, ctx.load_state().accounts("claude"))
             return 1
         assert argv[-3:-1] == ["--resume", "ours"]
@@ -145,6 +146,7 @@ def test_cold_start_and_hop_never_install_b_into_stock_item(ctx, monkeypatch):
     def spawn(argv, output, on_tick=None, *, env=None):
         calls.append(argv)
         if len(calls) == 1:
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n")
             return 1
         return 0
@@ -181,9 +183,10 @@ def test_resume_forms_hop_to_the_exact_changed_transcript(ctx, args):
         if len(calls) == 1:
             (root / "ours.jsonl").write_text(json.dumps({"sessionId": "our-id", "cwd": os.getcwd()}) + "\n")
             (root / "other-cwd.jsonl").write_text(json.dumps({"sessionId": "other", "cwd": "/other"}) + "\n")
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", "our-id", "continue"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", "our-id", "continue"]
         assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
@@ -203,6 +206,7 @@ def test_ambiguous_continue_never_stops_child_and_restores_other_tabs_selection(
         state = ctx.load_state()
         state.set_active("claude", "b@test")
         state.save()
+        write_claude_recording(ctx, "a@test")  # confirm limit so probe reaches _capture_claude_resume
         assert not output(b"5-hour limit reached\n")
         assert ctx.load_state().active("claude") == "b@test"
         count = len(probes)
@@ -229,8 +233,9 @@ def test_postexit_hop_resolves_continue_session_and_saves_settings(ctx):
             value = json.loads(config.read_text())
             value["mcpServers"] = {"added": {"command": "run"}}
             config.write_text(json.dumps(value))
+            write_claude_recording(ctx, "a@test")
             return 3
-        assert argv == ["claude", "--resume", "our-id", "continue"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", "our-id", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", ["--continue"], spawn=spawn, get=get) == 0
@@ -329,9 +334,10 @@ def test_a_known_session_id_cannot_be_replaced_by_another_tabs_transcript(ctx, a
         calls.append(argv)
         if len(calls) == 1:
             (root / "other.jsonl").write_text(json.dumps({"sessionId": "other", "cwd": os.getcwd()}) + "\n")
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", "ours", "continue"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", "ours", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", args, spawn=spawn, get=get) == 0
@@ -366,6 +372,7 @@ def test_subscription_handoffs_only_write_stock_with_equal_owner_proof(ctx, monk
     def spawn(argv, output, on_tick=None, *, env=None):
         calls.append(argv)
         if not cold and len(calls) == 1:
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n")
             return 1
         assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
@@ -432,9 +439,10 @@ def test_resume_picker_and_equal_signs_preserve_the_selected_session(ctx, args, 
             root = ctx._claude_real / "projects" / "p"
             root.mkdir(parents=True)
             (root / "picked.jsonl").write_text(json.dumps({"sessionId": "picked", "cwd": os.getcwd()}) + "\n")
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", expected, "continue"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", expected, "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", args, spawn=spawn, get=get) == 0
@@ -451,7 +459,7 @@ def test_claude_cold_paid_resume_never_scans_codex_transcripts(ctx, monkeypatch)
     monkeypatch.setattr(L.rollout, "scan_rollouts", lambda *a, **kw:
                         pytest.fail("Claude paid resume consulted Codex transcripts"))
     def spawn(argv, output, on_tick=None, *, env=None):
-        assert argv[1:] == ["--resume", THREAD, "--model", MODEL]
+        assert strip_settings_arg(argv)[1:] == ["--resume", THREAD, "--model", MODEL]
         assert env["ANTHROPIC_AUTH_TOKEN"] == SECRET
         return 0
     assert L.run(ctx, "claude", ["--resume", THREAD], spawn=spawn,
@@ -484,8 +492,9 @@ def test_continue_session_is_pinned_before_later_tabs_append_after_exit(ctx, mon
         if len(calls) == 1:
             (root / "ours.jsonl").write_text(json.dumps({"sessionId": "ours", "cwd": os.getcwd()}) + "\n")
             race["exited"] = True
+            write_claude_recording(ctx, "a@test")
             return 3
-        assert argv == ["claude", "--resume", "ours", "continue"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", "ours", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", ["--continue"], spawn=spawn, get=get) == 0
@@ -519,7 +528,8 @@ def test_click_while_claude_is_busy_waits_for_quiet_then_resumes_without_continu
             assert on_tick()                # quiet now: the waiting click is taken
             return -15
         # Resumes the pinned session; a click is not a limit hop, so no "continue" is sent.
-        assert argv[:2] == ["claude", "--resume"] and len(argv) == 3
+        _a = strip_settings_arg(argv)
+        assert _a[:2] == ["claude", "--resume"] and len(_a) == 3
         assert L.AUTO_CONTINUE_PROMPT not in argv
         assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
         return 0
@@ -528,3 +538,70 @@ def test_click_while_claude_is_busy_waits_for_quiet_then_resumes_without_continu
     assert L.run(ctx, "claude", [], spawn=spawn, get=get, notify=messages.append) == 0
     assert len(calls) == 2
     assert sum("once it's idle" in m for m in messages) == 1
+
+
+def _limit_row(reset_epoch):
+    return json.dumps({"type": "assistant", "timestamp": iso(now()), "isApiErrorMessage": True,
+                       "error": "rate_limit", "apiError": "usage_limit_reached",
+                       "apiErrorStatus": 429,
+                       "quotaLimits": {"status": "rejected", "resetsAt": reset_epoch,
+                                       "rateLimitType": "five_hour"}}) + "\n"
+
+
+def test_limit_row_in_this_sessions_transcript_hops_and_continues(ctx):
+    """The structured limit row in the child's OWN transcript is enough to hop — no banner,
+    no usage call — and the resumed session gets the automatic "continue"."""
+    setup(ctx)
+    root = ctx._claude_real / "projects" / "p"
+    root.mkdir(parents=True)
+    reset = int((now() + timedelta(hours=2)).timestamp())
+    calls = []
+    homes = []
+
+    def spawn(argv, output, on_tick=None, *, env=None):
+        calls.append(argv)
+        homes.append(env["CLAUDE_CONFIG_DIR"])
+        if len(calls) == 1:
+            sid = argv[argv.index("--session-id") + 1]
+            (root / f"{sid}.jsonl").write_text(
+                json.dumps({"sessionId": sid, "cwd": os.getcwd()}) + "\n" + _limit_row(reset))
+            assert on_tick()
+            return -15
+        assert argv[-1] == L.AUTO_CONTINUE_PROMPT
+        return 0
+
+    get = lambda *a: pytest.fail("no network call may confirm a Claude limit")
+    assert L.run(ctx, "claude", [], spawn=spawn, get=get) == 0
+    assert len(calls) == 2
+    first = next(e for e in ("a@test", "b@test") if str(ctx.claude_home(e)) == homes[0])
+    assert homes[1] != homes[0]
+    seat = ctx.load_state().get_seat("claude", first)
+    assert parse_iso(seat["limited_until"]).timestamp() == pytest.approx(reset, abs=1)
+
+
+def test_another_sessions_limit_row_on_the_same_seat_is_not_this_childs_transcript(ctx):
+    """A second terminal's transcript must never be followed as if it were this child's."""
+    setup(ctx)
+    root = ctx._claude_real / "projects" / "p"
+    root.mkdir(parents=True)
+    other = root / "other-session.jsonl"
+    active = ctx.load_state().active("claude")
+    seat_dir = ctx.data_dir / "claude-usage" / L._seat_id_for(ctx, active)
+    seat_dir.mkdir(parents=True)
+    # The other session's recording is the seat's newest reading and points at its transcript.
+    (seat_dir / "other-session.json").write_text(json.dumps({
+        "session_id": "other-session", "transcript_path": str(other),
+        "recorded_at": now().timestamp() + 5, "rate_limits": {}}))
+    calls = []
+
+    def spawn(argv, output, on_tick=None, *, env=None):
+        calls.append(argv)
+        sid = argv[argv.index("--session-id") + 1]
+        (root / f"{sid}.jsonl").write_text(json.dumps({"sessionId": sid}) + "\n")
+        other.write_text(_limit_row(int((now() + timedelta(hours=1)).timestamp())))
+        assert not on_tick()
+        assert not on_tick()
+        return 0
+
+    assert L.run(ctx, "claude", [], spawn=spawn, get=lambda *a: (0, "")) == 0
+    assert len(calls) == 1

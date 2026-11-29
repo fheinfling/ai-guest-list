@@ -114,6 +114,42 @@ def _no_background_keep_warm(request, monkeypatch):
         monkeypatch.setattr(bridge, "_start_keep_warm", lambda _ctx: None)
 
 
+def strip_settings_arg(argv: list) -> list:
+    """Remove the '--settings <json>' pair injected by the launcher's status-line hook.
+
+    Use in test assertions that check the exact argv passed to spawn:
+        assert strip_settings_arg(argv) == ["claude", "--session-id", ...]
+    """
+    if len(argv) >= 3 and argv[1] == "--settings":
+        return [argv[0], *argv[3:]]
+    return argv
+
+
+def write_claude_recording(ctx, email: str, used_pct: float = 100.0,
+                           future_reset_secs: float = 3600.0) -> None:
+    """Write a fake status-line recording for a Claude seat.
+
+    Call this before spawning Claude in a test to simulate the status-line hook having
+    reported usage, so _claude_recording_says() returns "confirmed" (used_pct >= 100) or
+    "dismissed" (used_pct < 90) instead of "unknown".
+    """
+    import time as _time
+    import json as _json
+    seat_id = ctx.claude_home(email).name
+    seat_dir = ctx.data_dir / "claude-usage" / seat_id
+    seat_dir.mkdir(parents=True, exist_ok=True)
+    recording = {
+        "recorded_at": _time.time(),
+        "rate_limits": {
+            "five_hour": {
+                "used_percentage": used_pct,
+                "resets_at": _time.time() + future_reset_secs,
+            }
+        },
+    }
+    (seat_dir / "test-session.json").write_text(_json.dumps(recording))
+
+
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch):
     """HTTP tests inject transports or urllib handlers; no test may open a real connection."""

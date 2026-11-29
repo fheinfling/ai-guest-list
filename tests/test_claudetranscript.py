@@ -343,3 +343,21 @@ def test_watcher_ignores_non_jsonl_subagent_files(tmp_path):
     w = _watcher(main_path)
     # Must not crash and must produce no events
     assert w.poll() == []
+
+
+def test_requeued_events_come_back_first_on_the_next_poll(tmp_path):
+    """A caller that only inspects one kind of event must not swallow the others."""
+    from datetime import datetime, timezone
+    from acctsw.claudetranscript import AuthFailed, LimitHit, Revoked, TranscriptWatcher
+    path = tmp_path / "s.jsonl"
+    path.write_text("")
+    w = TranscriptWatcher(path, datetime(2000, 1, 1, tzinfo=timezone.utc))
+    assert w.poll() == []
+    w.requeue([Revoked()])
+    w.requeue([AuthFailed()])
+    path.write_text(json.dumps({"isApiErrorMessage": True, "error": "rate_limit",
+                                "quotaLimits": {"status": "rejected", "resetsAt": 1}}) + "\n")
+    events = w.poll()
+    assert events[:2] == [AuthFailed(), Revoked()]
+    assert isinstance(events[2], LimitHit)
+    assert w.poll() == []

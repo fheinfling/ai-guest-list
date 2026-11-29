@@ -96,14 +96,6 @@ def codex_credits_depleted_body(*, plan_type="team",
 
 # --- parsers ----------------------------------------------------------------------------------
 
-def test_parse_claude_shapes():
-    w = U.parse_claude({"five_hour": {"utilization": 12, "resets_at": "2026-01-01T00:00:00+00:00"},
-                        "seven_day": {"utilization": 80, "resets_at": "2026-01-02T00:00:00+00:00"}})
-    assert w["5h"].used_pct == 12.0
-    assert w["weekly"].used_pct == 80.0
-    assert w["weekly"].resets_at.startswith("2026-01-02")
-
-
 def test_parse_codex_real_shape():
     body = json.loads(codex_ok_body(primary=20.0, secondary=70.0))
     w = U.parse_codex(body)
@@ -217,11 +209,6 @@ def test_parse_codex_alt_layout_and_epoch_reset():
     assert w["5h"].resets_at.startswith("2030")  # epoch → iso
 
 
-def test_parse_missing_windows_are_empty():
-    w = U.parse_claude({})
-    assert w["5h"].used_pct is None and w["5h"].resets_at is None
-
-
 @pytest.mark.parametrize("payload", [{}, {"rate_limit": "nope"}, {"credits": []}])
 def test_parse_codex_flags_tolerates_garbage(payload):
     """The flag parser must never raise on an unexpected shape — it degrades to all-unknown."""
@@ -308,19 +295,6 @@ def test_poll_restamps_a_pre_upgrade_workspace_fingerprint_without_a_phantom_mov
     assert "moved_note" not in state.data
 
 
-def test_successful_poll_rereads_claude_plan(ctx):
-    """A Max→Pro subscription change must not stay frozen at the add-time plan."""
-    ctx.cred["claude"].set_live(make_claude_blob("max"))
-    state = ctx.load_state()
-    acct.add(ctx, state, "claude", email="c@x.com")
-    assert state.get_seat("claude", "c@x.com")["plan"] == "Max"
-
-    ctx.claude_cred("c@x.com").set_live(make_claude_blob("pro"))
-    U.refresh(ctx, state, "claude", force=True, user_agent="claude-code/x",
-              get=fake_get({P.CLAUDE_USAGE_URL: (200, claude_ok_body())}))
-    assert state.get_seat("claude", "c@x.com")["plan"] == "Pro"
-
-
 def test_successful_poll_detects_new_subscription_under_same_email(ctx):
     """A changed provider account id under one email is a new subscription: the old hard rest and
     auth backoff must be cleared, and the snapshot notice must tell the UI what happened."""
@@ -376,23 +350,6 @@ def test_classify(status, err):
     assert U._classify(status) == err
 
 
-def test_fetch_claude_unauthorized_sets_error():
-    u = U.fetch_claude("tok", user_agent="claude-code/x",
-                       get=fake_get({P.CLAUDE_USAGE_URL: (401, "")}))
-    assert u.ok is False and u.error == "unauthorized"
-
-
-def test_fetch_claude_forbidden_marks_lost_entitlement():
-    """A 403 is a revoked/downgraded subscription, not routine parked-seat token expiry."""
-    u = U.fetch_claude("tok", user_agent="claude-code/x",
-                       get=fake_get({P.CLAUDE_USAGE_URL: (403, "")}))
-    assert u.ok is False and u.error == "forbidden"
-
-
-def test_fetch_claude_no_token():
-    assert U.fetch_claude(None).error == "no_token"
-
-
 def test_fetch_codex_ok_parses_windows():
     u = U.fetch_codex("tok", "acc", get=fake_get({P.CODEX_USAGE_URL: (200, codex_ok_body())}))
     assert u.ok and u.windows["weekly"].used_pct == 70.0
@@ -405,16 +362,6 @@ def test_fetch_codex_sends_account_header():
         return 200, codex_ok_body()
     U.fetch_codex("tok", "acc-123", get=cap)
     assert seen.get(P.CODEX_ACCOUNT_ID_HEADER) == "acc-123"
-
-
-def test_fetch_claude_sends_required_headers():
-    seen = {}
-    def cap(url, headers, timeout):
-        seen.update(headers)
-        return 200, claude_ok_body()
-    U.fetch_claude("tok", user_agent="claude-code/9.9", get=cap)
-    assert seen["anthropic-beta"] == P.CLAUDE_OAUTH_BETA
-    assert seen["User-Agent"] == "claude-code/9.9"
 
 
 # --- refresh orchestration --------------------------------------------------------------------
@@ -902,7 +849,7 @@ def test_refresh_live_retries_parked_offline_failure_after_31_seconds(ctx, monke
         assert stored == usage
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex"])
 def test_active_tick_also_fetches_only_due_parked_offline_seats(ctx, monkeypatch, tool):
     at = now()
     monkeypatch.setattr(U, "now", lambda: at)
@@ -926,11 +873,11 @@ def test_active_tick_also_fetches_only_due_parked_offline_seats(ctx, monkeypatch
 
     def get(url, headers, timeout):
         calls.append(url)
-        return 200, codex_ok_body() if tool == "codex" else claude_ok_body()
+        return 200, codex_ok_body()
 
     result = U.refresh_live(ctx, tool, active_only=True, get=get, user_agent="test")
     assert result[tool] == {"offline@example.test": "ok", "recent@example.test": "cached"}
-    assert calls == [P.CODEX_USAGE_URL if tool == "codex" else P.CLAUDE_USAGE_URL]
+    assert calls == [P.CODEX_USAGE_URL]
     stored = ctx.load_state().get_seat(tool, "offline@example.test")["usage"]
     assert stored["ok"] and stored["error_streak"] == 0
 
@@ -1020,16 +967,6 @@ def test_seat_blob_uses_fresh_private_snapshot_for_supervised_codex(ctx, monkeyp
     monkeypatch.setattr(session, "active_session",
                         lambda _data_dir, _tool, **_kwargs: {"email": email, "pid": 1, "started_at": "x"})
     assert U.codex_token_account(U._seat_blob(ctx, state, "codex", email))[0] == "fresh"
-
-
-def test_claude_refresh_path(ctx):
-    ctx.cred["claude"].set_live(make_claude_blob())
-    state = ctx.load_state()
-    acct.add(ctx, state, "claude", email="c@x.com")
-    get = fake_get({P.CLAUDE_USAGE_URL: (200, claude_ok_body(five=20.0, week=60.0))})
-    summary = U.refresh(ctx, state, "claude", force=True, get=get, user_agent="claude-code/x")
-    assert summary["claude"]["c@x.com"] == "ok"
-    assert state.get_seat("claude", "c@x.com")["usage"]["windows"]["weekly"]["used_pct"] == 60.0
 
 
 def test_refresh_live_fetches_outside_lock_and_commits_fresh_state(ctx, monkeypatch):
@@ -1157,28 +1094,23 @@ def test_refresh_live_rejects_removed_and_readded_same_email(ctx):
     assert ctx.load_state().get_seat("codex", email)["usage"] is None
 
 
-def test_refresh_live_starts_both_active_providers_before_either_finishes(ctx):
-    ctx.cred["codex"].set_live(make_codex_blob("a@x.com"))
-    acct.add(ctx, ctx.load_state(), "codex", email="a@x.com")
-    ctx.cred["claude"].set_live(make_claude_blob())
-    acct.add(ctx, ctx.load_state(), "claude", email="c@x.com")
-    both_started = threading.Event()
-    seen = []
-    guard = threading.Lock()
+def test_refresh_live_fetches_all_due_codex_seats(ctx):
+    """Both codex seats get fetched when both are due."""
+    state = _seed_two_codex(ctx)
+    # Force both seats to be due.
+    for seat in state.accounts("codex").values():
+        seat["usage"] = {"last_attempted_at": "2000-01-01T00:00:00+00:00", "error_streak": 0}
+    state.save()
+    calls = []
 
     def get(url, headers, timeout):
-        with guard:
-            seen.append(url)
-            if len(seen) == 2:
-                both_started.set()
-        assert both_started.wait(1), "the other active provider was postponed"
-        body = codex_ok_body() if url == P.CODEX_USAGE_URL else claude_ok_body()
-        return 200, body
+        calls.append(headers.get("Authorization", ""))
+        return 200, codex_ok_body()
 
-    summary = U.refresh_live(ctx, active_only=True, force=True, get=get,
-                             user_agent="claude-code/x")
+    summary = U.refresh_live(ctx, "codex", active_only=False, force=True, get=get)
     assert summary["codex"]["a@x.com"] == "ok"
-    assert summary["claude"]["c@x.com"] == "ok"
+    assert summary["codex"]["b@x.com"] == "ok"
+    assert len(calls) == 2
 
 
 def test_refresh_live_reads_supervised_codex_home_instead_of_shared_mirror(ctx, monkeypatch):
@@ -1269,8 +1201,7 @@ def _epoch(iso_s):
 
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("error_type", ["certificate", "ssl"])
-@pytest.mark.parametrize("tool", ["codex", "claude"])
-def test_tls_failures_are_distinct_from_network(monkeypatch, wrapped, error_type, tool):
+def test_tls_failures_are_distinct_from_network(monkeypatch, wrapped, error_type):
     import ssl
     import urllib.error
 
@@ -1283,22 +1214,19 @@ def test_tls_failures_are_distinct_from_network(monkeypatch, wrapped, error_type
 
     monkeypatch.setattr(U.urllib.request, "urlopen", fail)
     monkeypatch.setattr(U.urllib.request, "build_opener", lambda *_: SimpleNamespace(open=fail))
-    result = (U.fetch_codex("token", None) if tool == "codex"
-              else U.fetch_claude("token", user_agent="test"))
+    result = U.fetch_codex("token", None)
     assert result.error == "tls"
     assert result.ok is False
 
 
 @pytest.mark.parametrize("status", [0, 1, 200])
-@pytest.mark.parametrize("tool", ["codex", "claude"])
-def test_transport_error_takes_precedence_over_status(monkeypatch, status, tool):
+def test_transport_error_takes_precedence_over_status(monkeypatch, status):
     def no_classify(*args):
         pytest.fail("an explicit transport error must bypass HTTP status classification")
 
     monkeypatch.setattr(U, "_classify", no_classify)
     get = lambda *_: U.HttpReply(status, "", None, error="tls")
-    result = (U.fetch_codex("token", None, get=get) if tool == "codex"
-              else U.fetch_claude("token", get=get, user_agent="test"))
+    result = U.fetch_codex("token", None, get=get)
     assert result.error == "tls"
     assert result.ok is False
 
@@ -1324,7 +1252,7 @@ def test_real_connection_failures_keep_status_zero(monkeypatch, error, wrapped):
     assert U.fetch_codex("token", None).error == expected
 
 
-@pytest.mark.parametrize("url", [P.CODEX_USAGE_URL, P.CLAUDE_USAGE_URL, P.CLAUDE_PROFILE_URL])
+@pytest.mark.parametrize("url", [P.CODEX_USAGE_URL, P.CLAUDE_PROFILE_URL])
 @pytest.mark.parametrize("reason", [socket.gaierror(socket.EAI_NONAME, "DNS unavailable"),
                                     ConnectionRefusedError("connection refused"),
                                     *[OSError(code, "connection unavailable") for code in (
@@ -1339,7 +1267,6 @@ def test_pre_request_url_errors_are_offline(monkeypatch, url, reason):
     reply = U._default_get(url, {}, 1)
     assert reply == (0, "") and reply.error == "offline"
     assert U.fetch_codex("token", None).error == "offline"
-    assert U.fetch_claude("token", user_agent="test").error == "offline"
 
 
 @pytest.mark.parametrize("url", [P.CODEX_USAGE_URL, P.CLAUDE_PROFILE_URL])
@@ -1358,7 +1285,6 @@ def test_read_failure_after_status_200_remains_network(monkeypatch, url, error):
     reply = U._default_get(url, {}, 1)
     assert reply == (0, "")
     assert U.fetch_codex("token", None, get=lambda *_: reply).error == "network"
-    assert U.fetch_claude("token", user_agent="test", get=lambda *_: reply).error == "network"
 
 
 @pytest.mark.parametrize("reason", [TimeoutError("connect timed out"),
@@ -1373,11 +1299,10 @@ def test_ambiguous_url_errors_remain_network(monkeypatch, reason):
     assert U.fetch_codex("token", None).error == "network"
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
 @pytest.mark.parametrize("reason", [socket.gaierror(socket.EAI_NONAME, "DNS unavailable"),
                                     ConnectionRefusedError("connection refused"),
                                     OSError(errno.ENETUNREACH, "network unreachable")])
-def test_usage_redirect_then_connection_failure_remains_network(monkeypatch, tool, reason):
+def test_usage_redirect_then_connection_failure_remains_network(monkeypatch, reason):
     requests = []
 
     class RedirectThenFail(urllib.request.HTTPSHandler):
@@ -1396,14 +1321,12 @@ def test_usage_redirect_then_connection_failure_remains_network(monkeypatch, too
     # The original urlopen path must also use the real redirect machinery, without sockets.
     opener = urllib.request.build_opener()
     monkeypatch.setattr(U.urllib.request, "urlopen", opener.open)
-    fetch = (lambda: U.fetch_codex("token", None)) if tool == "codex" else (
-        lambda: U.fetch_claude("token", user_agent="test"))
+    fetch = lambda: U.fetch_codex("token", None)
     assert fetch().error == "network"
-    original = P.CODEX_USAGE_URL if tool == "codex" else P.CLAUDE_USAGE_URL
-    assert requests == [original, "https://redirect.test/usage"]
+    assert requests == [P.CODEX_USAGE_URL, "https://redirect.test/usage"]
     # Redirect state belongs to one request, so a subsequent direct failure is still offline.
     assert fetch().error == "offline"
-    assert requests == [original, "https://redirect.test/usage", original]
+    assert requests == [P.CODEX_USAGE_URL, "https://redirect.test/usage", P.CODEX_USAGE_URL]
 
 
 def test_worker_records_internal_error_redacts_traceback_and_keeps_attempt_order(ctx, monkeypatch, capsys):
