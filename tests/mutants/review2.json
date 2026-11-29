@@ -18,15 +18,6 @@
     ]
   },
   {
-    "label": "a recv reset becomes a half close",
-    "file": "acctsw/seatproxy.py",
-    "old": "return    # A reset ends the whole tunnel; only orderly EOF can half-close.",
-    "new": "data = b\"\"",
-    "test": [
-      "tests/test_seatproxy.py::test_pump_recv_oserror_ends_tunnel"
-    ]
-  },
-  {
     "label": "add name loses its length limit",
     "file": "app/web/render.mjs",
     "old": "class=\"add-input\" maxlength=\"32\"",

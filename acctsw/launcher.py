@@ -76,11 +76,10 @@ Notifier = Callable[[str], None]
 # its limit-flagging can share it; re-exported here for the handlers and existing callers/tests).
 DEFAULT_COOLDOWN = usage_mod.DEFAULT_COOLDOWN
 MAX_SWITCHES = 6      # safety bound on auto-relaunches within one `run`
-MAX_INPLACE_SWITCHES = 12   # separate bound on in-place seat hops (no restart) within one `run`
-HANDOVER_QUIET_S = 10.0     # a handover restart waits for this much silence on the child's PTY:
-                            # a running tool redraws its spinner, an idle prompt prints nothing
-# What an in-place hop came to (see run()._hop_in_place).
-HOPPED, NOT_SERVABLE, REFUSED, STAY = "hopped", "not_servable", "refused", "stay"
+HANDOVER_QUIET_S = 10.0     # a manual-click restart waits for this much silence on the child's PTY
+                            # and transcript/subagent files: a running tool redraws its spinner
+AUTO_CONTINUE_PROMPT = "continue"  # positional prompt appended to `claude --resume <id>` after a
+                                   # limit- or auth-driven hop so the session continues automatically
 CROSSING_POLL_S = 5.0       # while a business/personal question is open, a wait re-checks this often
 TICK_INTERVAL_S = 2.0   # heartbeat for the structured signals (rollout JSONL + state file). Cheap
                         # by construction: one incremental read of an already-open path and one
@@ -1444,52 +1443,6 @@ def _claude_env(ctx: Context, email: str) -> dict:
     return env
 
 
-# --- in-place seat switching (the seat proxy) -------------------------------------------------
-# The real modules are imported lazily, only when the feature is on, so a launcher without them
-# (or with the feature off) behaves exactly as before. Tests inject fakes through run().
-
-def _default_swap_factory(ctx: Context, args=()):
-    """The live SeatSwap for one run, or None when the feature is off or can't be served (the
-    setting, ACCTSW_IN_PLACE_SWITCH=0, a custom API endpoint or key in the environment). Raises
-    when the proxy can't start; run() then falls back to restarting the child."""
-    from . import seatswap
-    if not seatswap.enabled(ctx, args=args):
-        return None
-    return seatswap.SeatSwap(ctx)
-
-
-def _inplace_eligible(ctx: Context, email: str, *, home_email: str) -> str | None:
-    """The token ``email`` can serve the running child with now, else None (restart instead)."""
-    from . import seatswap
-    return seatswap.eligible(ctx, email, home_email=home_email)
-
-
-def _tier_pair(ctx: Context, email: str, *, home_email: str) -> tuple[str, str] | None:
-    """(home's plan tier, ``email``'s) when nothing but the tier keeps ``email`` from serving
-    the child in place, else None."""
-    from . import claudehome, seatswap, seattier
-    if seatswap.eligible_reason(ctx, email, home_email=home_email) != "tier":
-        return None
-    home, other = (seattier.tier(claudehome.load(ctx, home_email)),
-                   seattier.tier(claudehome.load(ctx, email)))
-    return (home, other) if home and other else None
-
-
-def _inplace_seat(email: str, token: str | None):
-    """What the proxy binds: ``token`` None means the child's own login (its home seat)."""
-    from .seatproxy import Seat
-    return Seat(email, token)
-
-
-def _load_seattier():
-    """plan-tier approvals for in-place hops, or None on an engine that has none yet."""
-    try:
-        from . import seattier
-    except ImportError:
-        return None
-    return seattier
-
-
 def _load_seatkind():
     """business/personal crossing rules, or None on an engine that has none yet."""
     try:
@@ -1518,13 +1471,10 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
         max_switches: int = MAX_SWITCHES,
         sleep: Callable[[float], None] = time.sleep,
         key: str | None = None, confirm: Callable[[dict], bool] | None = None,
-        swap_factory: Callable[[Context], object] | None = None,
-        seatkind=None, seattier=None) -> int:
+        seatkind=None) -> int:
     """Launch ``tool`` with the best seat, auto-switching + resuming on limits. Returns exit code.
 
-    ``swap_factory`` builds the in-place seat switcher (default: the real SeatSwap, when enabled);
-    ``seatkind`` carries the business/personal crossing rules and ``seattier`` the plan-tier
-    approvals (default: the real modules)."""
+    ``seatkind`` carries the business/personal crossing rules (default: the real module)."""
     if key is not None and args and args[0] in _PASSTHROUGH_CMDS:
         raise AcctswError("a pinned key is for a work session, not a sign-in command")
     if args and args[0] in _PASSTHROUGH_CMDS:
@@ -2052,44 +2002,14 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
         )
         watcher_thread.start()
 
-    # In-place seat switching: a proxy inside this process carries the LIVE child to another seat
-    # on a limit, no restart. Its thread only posts Hits (and waits); every decision is still made
-    # here on the main thread, by the heartbeat, through the one shared decision tail below.
-    swap = None
-    inplace = {
-        "hops": 0,          # in-place hops this run (MAX_INPLACE_SWITCHES; not ``switches``)
-        "hit": None,        # the proxy Hit the decision tail is deciding right now, if any
-        "hopped": False,    # the last decision moved the child in place (it is not blocked)
-        "tokens": {},       # seat -> the token last bound for it (an auth Hit re-reads against it)
-        "dead": {},         # seat -> a token that got a 401: not served in place until it renews
-        "handover": False,  # maintain() asked for a handover restart; waiting for a quiet child
-        "off": False,       # the proxy can't be trusted to carry the child: no hops away from home
-        "tls": False,       # a client rejected the proxy's TLS (handled once)
-        "upstream": False,  # the proxy never reached the API (handled once)
-        "tls_restart": False,   # the one restart without the proxy env has been used
-        "tier_asked": set(),    # tier pairs this run already asked the user about
-        "model": None,      # a seat that refused the session's model: restart on it when quiet
-        "model_done": set(),    # seats already restarted on for that (once per run each)
-        "model_said": False,    # the user heard about a refused model (once per run)
-    }
     # Crossing business <-> personal needs the user's say-so. One request per move per session;
     # ``pending`` is the (from, to) the heartbeat watches for an approval.
     kinds = seatkind if seatkind is not None else _load_seatkind()
-    tiers = seattier if seattier is not None else _load_seattier()
     # One session id for every question about this session — the supervisor's pid, which is also
     # what the app uses when a click asks this session — so withdraw() reaches all of them.
     crossing = {"requested": set(), "pending": None, "sid": str(os.getpid())}
-
-    def _swapcall(method: str, *args, default=None, **kwargs):
-        """Every call into the swap goes through here: the proxy is an optimisation, so no error
-        of its may ever leave run() or stop the child. Logged; the binding stays as it was."""
-        if swap is None:
-            return default
-        try:
-            return getattr(swap, method)(*args, **kwargs)
-        except Exception:
-            logging.getLogger(__name__).info("seat swap %s failed", method, exc_info=True)
-            return default
+    # Whether the pending restart should auto-continue (limit/auth hops only, never manual clicks).
+    auto_continue = False
 
     def _guarded(decide: Callable[..., bool], *args) -> bool:
         """A supervisor decision that raises must never unwind the spawn loop and take the
@@ -2102,9 +2022,8 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
             return False
 
     def running_seat() -> str | None:
-        """The seat this child is billed to now: the proxy's bound seat after an in-place hop,
-        else the seat it was launched on (whose own login the client holds)."""
-        return _swapcall("bound") or launch_email
+        """The seat this child is billed to — always the launch seat (no in-place switching)."""
+        return launch_email
 
     def _ledger_thread() -> str | None:
         if tool == "claude":
@@ -2189,22 +2108,6 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
         return json.dumps(st.data["tools"][tool].get("crossings"), sort_keys=True) != before
 
     try:
-        if tool == "claude" and key is None:
-            try:
-                swap = (swap_factory or (lambda c: _default_swap_factory(c, args)))(ctx)
-            except Exception:
-                # A proxy that can't start costs nothing but the feature: limits restart as before.
-                # Logged below WARNING: nothing may print into the child's terminal.
-                logging.getLogger(__name__).info("in-place seat switching unavailable",
-                                                 exc_info=True)
-                swap = None
-            # Before any child is pointed at it: can the proxy reach the API at all (TLS through
-            # a corporate proxy or a custom CA included)? If not, this run goes without it.
-            why = _swapcall("preflight", default="preflight raised") if swap is not None else None
-            if why:
-                logging.getLogger(__name__).info("in-place seat switching off: %s", why)
-                _swapcall("stop")
-                swap = None
         initial_resting: Decision | None = None
         if pin:
             # Explicit paid intent bypasses subscription selection/reconciliation entirely. It
@@ -2377,86 +2280,6 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
             except Exception:
                 return "unknown"
 
-        def _proxy_seat(email: str):
-            """What the proxy binds to serve ``email`` for this child, or None when that seat has
-            no token fit for in-place use right now (expiring, unreadable, another plan tier)."""
-            if email == launch_email:
-                return _inplace_seat(email, None)   # the child's own login: pure passthrough
-            try:
-                token = _inplace_eligible(ctx, email, home_email=launch_email)
-            except Exception:
-                return None   # e.g. a locked keychain: a restart can still serve it
-            if not token or token == inplace["dead"].get(email):
-                return None
-            return _inplace_seat(email, token)
-
-        def _inplace_on(target: str | None = None) -> bool:
-            """Can a hop be served in place at all right now? Only once the child has actually
-            sent /v1/messages through the proxy (a client that ignores the base URL would be
-            billed to its own login whatever we bind), and within MAX_INPLACE_SWITCHES while in
-            place is on for this run — except that going back to the child's own login is always
-            allowed."""
-            return (swap is not None
-                    and (target == launch_email
-                         or (not inplace["off"] and inplace["hops"] < MAX_INPLACE_SWITCHES))
-                    and bool(_swapcall("proxy_used", default=False)))
-
-        def _hop_in_place(target: str, *, frm: str | None, note: str | None = None) -> str:
-            """Carry the LIVE child to ``target`` without a restart: point the proxy at that seat
-            and commit the hop in state exactly as a restart would. HOPPED when done (answering
-            the proxy Hit under decision, if any); NOT_SERVABLE when in place can't serve it
-            (feature off or switched off now, proxy unused, budget spent, no eligible token, seat
-            gone), so the caller may restart; REFUSED when the business/personal approval the move
-            needs is gone, so nothing may move — and nothing may be killed either; STAY when the
-            commit itself failed (logged): a restart would only run into the same failure.
-            Going back to the child's own login ignores the budget and the in_place_switch
-            toggle: it is no switch at all, just the end of one.
-            The user's own click spends too: one that crosses rode on a live approval, and a
-            "once" is gone after this move (a click that doesn't cross spends nothing).
-            ``note`` replaces the notice ("" for none)."""
-            if not _inplace_on(target):
-                return NOT_SERVABLE
-            seat = _proxy_seat(target)
-            if seat is None:
-                return NOT_SERVABLE
-            try:
-                with ctx.locked():
-                    st = ctx.load_state()
-                    # The setting is read at the moment of decision: off means off, mid-run too.
-                    if st.get_seat(tool, target) is None or (
-                            target != launch_email
-                            and not st.settings().get("in_place_switch", True)):
-                        return NOT_SERVABLE
-                    if not _spend_crossing(st, frm, target):
-                        return REFUSED
-                    switch(ctx, st, tool, target, sync=False, mirror=False, save=False)
-                    st.save()
-            except Exception:
-                logging.getLogger(__name__).info("in-place hop to %s failed", target,
-                                                 exc_info=True)
-                return STAY
-            pending, inplace["hit"] = inplace["hit"], None
-            # The proxy replays the pending request on the new seat. An answer that came too late
-            # (the 429 already went through) is refused, so bind for the requests still to come.
-            if pending is None or not _swapcall("answer", pending, seat, default=False):
-                _swapcall("bind", seat)
-            inplace["tokens"][target] = seat.token
-            if target != launch_email:
-                inplace["hops"] += 1
-            inplace["hopped"] = True
-            tick["blocked"] = False
-            tick["blocked_until"] = 0.0
-            try:   # the hop is done; bookkeeping that fails must not undo it
-                mark_session(ctx.data_dir, tool, target, home=launch_email, thread=_ledger_thread())
-                if note is None:
-                    note = (f"{frm} needs a rest 💤 — {target} takes over, same session, no "
-                            f"restart ✨" if frm else f"{tool}: now on {target}, same session, "
-                            f"no restart ✨")
-                if note:
-                    notify(note)
-            except Exception:
-                logging.getLogger(__name__).info("in-place hop bookkeeping failed", exc_info=True)
-            return HOPPED
 
         def _approval_holds(frm: str | None, to: str) -> bool:
             """Checked right before a stop for a restart: is the business/personal approval the
@@ -2478,27 +2301,6 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 st.save()
             if fresh:
                 _crossing_notice(frm, target)
-
-        def _ask_tier(target: str) -> None:
-            """A hop to ``target`` goes by restart only because its plan tier differs from the
-            child's own: ask the user, once per pair, whether such hops may go in place. Never
-            waits and never stops the restart."""
-            if (tiers is None or not target or target == launch_email
-                    or not _inplace_on(target)):
-                return
-            try:
-                pair = _tier_pair(ctx, target, home_email=launch_email)
-                if pair is None or frozenset(pair) in inplace["tier_asked"]:
-                    return
-                with ctx.locked():
-                    st = ctx.load_state()
-                    if not st.settings().get("in_place_switch", True):
-                        return
-                    inplace["tier_asked"].add(frozenset(pair))
-                    if tiers.request(st, tool, *pair, now()):
-                        st.save()
-            except Exception:
-                logging.getLogger(__name__).info("tier request failed", exc_info=True)
 
         def _crossing_gate(state, frm: str | None, dec: Decision) -> tuple[str | None, bool]:
             """Under the lock: the landing seat this decision may NOT take because it crosses
@@ -2586,12 +2388,7 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                     if crossed is not None:
                         dec = Decision("give_up", None, dec.unlocks_at)
                 restart_ok = switches < max_switches
-                # In place serves limits only: an auth or entitlement signal means the child's
-                # own login is the problem, and only a restart gives it another one.
-                inplace_ok = reason == "limit" and _inplace_on(dec.email) and (
-                    dec.email == launch_email
-                    or bool(state.settings().get("in_place_switch", True)))
-                approved = auto_switch and dec.action == "switch" and (restart_ok or inplace_ok)
+                approved = auto_switch and dec.action == "switch" and restart_ok
                 if realigned and not approved:
                     # Not hopping after all: put the pointer back so a seat the user picked in the
                     # GUI still applies to their next session.
@@ -2652,47 +2449,31 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                         notify(f"{tool} hit a confirmed limit, but auto-switch is off — staying on this seat")
                         scan["auto_switch_off_notified"] = True
                     return False
-                # In place first: the session keeps going on the landing seat with no restart.
-                served = (_hop_in_place(landing, frm=active) if reason == "limit"
-                          else NOT_SERVABLE)
-                if served == HOPPED:
-                    clear()
-                    return False
-                if served == STAY:
-                    _undo_realign()   # the commit failed: no hop, and no restart into it either
-                    clear()
-                    scan["next_probe"] = time.monotonic() + PROBE_COOLDOWN_S
-                    return False
-                if served == REFUSED or (restart_ok and not _approval_holds(active, landing)):
+                if not _approval_holds(active, landing):
                     # The approval this crossing needed is gone: stay put and ask again.
                     _undo_realign()
                     _ask_again(active, landing)
                     clear()
                     scan["next_probe"] = time.monotonic() + PROBE_COOLDOWN_S
                     return False
-                if restart_ok:
-                    if tool == "claude" and not _capture_claude_resume():
-                        _undo_realign()
-                        notify("claude: couldn't identify this session for resume — staying on this seat")
-                        clear()
-                        return False
-                    exec_why = _exec_blocker()
-                    if exec_why:
-                        _undo_realign()
-                        _exec_stay(exec_why)
-                        clear()
-                        return False
-                    if served == NOT_SERVABLE and reason == "limit":
-                        _ask_tier(landing)   # in place would have taken it but for the tier?
-                    hit.update({
-                        "reason": reason,
-                        "email": landing,
-                        "active": active,
-                        "hard": hard,
-                    })
-                    return True
-                # In place could not take it and the restart budget is spent: a no-hop after all.
-                _undo_realign()
+                if tool == "claude" and not _capture_claude_resume():
+                    _undo_realign()
+                    notify("claude: couldn't identify this session for resume — staying on this seat")
+                    clear()
+                    return False
+                exec_why = _exec_blocker()
+                if exec_why:
+                    _undo_realign()
+                    _exec_stay(exec_why)
+                    clear()
+                    return False
+                hit.update({
+                    "reason": reason,
+                    "email": landing,
+                    "active": active,
+                    "hard": hard,
+                })
+                return True
 
             # No approved landing means no stop. Clear the rolling match so subsequent ordinary
             # output is not mistaken for a fresh banner; the child keeps its terminal and argv.
@@ -2866,6 +2647,9 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 argv = resume_cmd(ctx, tool) if resuming else build_cmd(ctx, tool, args)
                 if resuming and resume_thread:
                     argv = [argv[0], "resume" if tool == "codex" else "--resume", resume_thread]
+                    if tool == "claude" and auto_continue:
+                        argv = [*argv, AUTO_CONTINUE_PROMPT]
+            auto_continue = False
             if tool == "claude":
                 claudesync.converge(ctx)
                 claudehome.prepare_all(ctx)
@@ -2918,9 +2702,9 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 "blocked": False,             # a confirmed limit could not be acted on (yet)
                 "blocked_until": 0.0,         # monotonic: suppress re-deciding an unlandable limit
                 "gui_switch_notified": False,
+                "pending_click": None,        # a Claude seat clicked while busy: taken once quiet
                 "healthy_at": None,           # monotonic of the last structured "still has headroom"
                 "last_structured": None,      # last structured limit signal (post-exit evidence)
-                "proxy_limit_at": None,       # monotonic of the proxy's last structured limit Hit
                 "last_output": time.monotonic(),   # the child's last PTY output (handover waits)
                 "child_binary": enginerestart.binary_identity(argv[0]),
                 "restart_cli": False,
@@ -2928,7 +2712,6 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 "engine_probe": None,         # {"for", "done", "target"}: who the wrapper runs now
                 "engine_argv": None,          # what to exec once the child has stopped
                 "engine_claude": None,        # provisional resolution and safe picker argv
-                "routed": False,              # this child's traffic really goes through the proxy
             }
 
             def _tick_state() -> bool:
@@ -2940,6 +2723,16 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 writes are atomic temp+os.replace, so a reader never sees a torn file).
                 """
                 nonlocal seen_manual_switch
+                # A click that arrived while Claude was busy waits here until the child is
+                # quiet, as long as the user hasn't picked something else since.
+                waiting = tick["pending_click"]
+                if waiting is not None and _quiet():
+                    tick["pending_click"] = None
+                    snap = ctx.load_state()
+                    if (waiting != running_seat() and snap.active(tool) == waiting
+                            and snap.get_seat(tool, waiting) is not None):
+                        if _take_choice(waiting, frm=running_seat(), reason="manual"):
+                            return True
                 try:
                     m = os.stat(ctx.state_file).st_mtime_ns
                 except OSError:
@@ -2965,13 +2758,8 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                             # for it, like any other crossing, instead of moving.
                             _ask_again(billed, target)
                         else:
-                            inplace["hopped"] = False
                             if _take_choice(target, frm=billed, reason="manual"):
                                 return True
-                            if inplace["hopped"]:
-                                # Moved in place: this snapshot (and ``billed``) describe the seat
-                                # just left. Its rest must not be re-decided against the new seat.
-                                return False
                         # Not moved by the click: the checks below still apply to this tick.
                 pending = crossing["pending"]
                 if pending is not None and kinds.approved(snap, tool, *pending, now(),
@@ -3003,28 +2791,19 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 return False
 
             def _take_choice(target: str, *, frm: str | None, reason: str) -> bool:
-                """The user chose ``target`` (a click, or approving a crossing): in place when the
-                proxy can serve it, else stop for a restart there — except that a click never
-                restarts a running claude terminal: it applies to the next session, as it always
-                did. A click is not vetoed by auto-switch or the automatic hop budget; an approved
-                crossing is an automatic move the user allowed, so it needs auto-switch on and a
-                target that is still usable now."""
+                """The user chose ``target`` (a click, or approving a crossing): stop for a
+                restart there. A click is not vetoed by auto-switch or the automatic hop budget;
+                an approved crossing is an automatic move the user allowed, so it needs
+                auto-switch on and a target that is still usable now."""
                 if reason == "crossing":
                     if not _auto_switch_is_on():
                         return False
                     if not _seat_usable(target, frm=frm):
                         return False   # it rested or signed out since: nothing to take
-                served = _hop_in_place(target, frm=frm)
-                if served in (HOPPED, STAY):
-                    return False
-                if served == REFUSED:
-                    _ask_again(frm, target)
-                    return False
-                if reason == "manual" and tool == "claude":
-                    if not tick["gui_switch_notified"]:
-                        tick["gui_switch_notified"] = True
-                        notify(f"{tool} is still running on {frm}; your new seat applies to "
-                               f"the next session")
+                if reason == "manual" and tool == "claude" and not _quiet():
+                    if tick["pending_click"] != target:
+                        notify(f"{tool} is busy — it moves to the new seat once it's idle")
+                    tick["pending_click"] = target
                     return False
                 exec_why = _exec_blocker()
                 if exec_why:
@@ -3044,17 +2823,13 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                         _ask_again(frm, target)
                         return False
                     active = ctx.load_state().active(tool)
-                    _ask_tier(target)
                 hit.update(reason=reason, email=target, active=active, frm=frm, hard=False,
                            handled=True)
                 return True
 
             def _tick_decide(**kw) -> bool:
-                inplace["hopped"] = False
                 if _decide_and_maybe_stop(**kw):
                     return True
-                if inplace["hopped"]:
-                    return False   # carried over in place: the child is not stuck, nothing to block
                 # Nowhere to land (or no budget): don't re-decide — and re-notify — every 2s.
                 tick["blocked"] = True
                 tick["blocked_until"] = time.monotonic() + TICK_BLOCK_S
@@ -3092,8 +2867,7 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                     return False   # the seat we are on is not out (any more) — nothing to recover
                 if seat.get("limit_source") not in ("usage", "hard"):
                     return False   # only our own weak guess says it is out
-                if switches >= max_switches and not (
-                        swap is not None and inplace["hops"] < MAX_INPLACE_SWITCHES):
+                if switches >= max_switches:
                     return False
                 sel = choose(snap, tool, origin=billed, home=launch_email,
                              exclude=set(auth_failed) | ({billed} if billed else set()))
@@ -3105,171 +2879,16 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                                     source=seat.get("limit_source"),
                                     detail=seat.get("limit_detail"))
 
-            def _on_hit(h) -> bool:
-                """One proxy Hit (limit, auth, or model rejection), decided like any other
-                confirmed signal. Every Hit gets exactly one answer: the seat to replay on, or None
-                to pass the response through to the child."""
-                if h.kind == "limit":
-                    tick["proxy_limit_at"] = time.monotonic()
-                billed = running_seat()
-                if h.seat != billed:
-                    # Sent before an earlier decision moved the proxy on: replay where it is now.
-                    _swapcall("answer", h, _proxy_seat(billed) if billed else None)
-                    return False
-                if h.kind == "auth":
-                    _on_auth_hit(h, billed)
-                    return False   # a 401 on a borrowed token never costs the child a restart
-                if h.kind == "model":
-                    _on_model_hit(h, billed)
-                    return False   # any restart for it waits for a quiet child (_tick_swap)
-                if time.monotonic() < tick["blocked_until"]:
-                    _swapcall("answer", h, None)   # decided already, nowhere to land: pass it on
-                    return False
-                inplace["hit"] = h
-                stop = _tick_decide(reason="limit", reset_at=h.reset_at, detail=h.detail,
-                                    source="usage")
-                if inplace["hit"] is not None:
-                    _swapcall("answer", inplace["hit"], None)
-                    inplace["hit"] = None
-                return stop
-
-            def _on_auth_hit(h, billed: str | None) -> None:
-                """A borrowed seat's token got a 401. One 401 is no proof the seat is dead (its
-                login may simply have been renewed), so: replay on a fresher token if the seat has
-                one; else move in place to another seat; else back to the child's own login. The
-                seat is not written off for the run, and nothing here ever restarts the child."""
-                inplace["hit"] = h
-                fresh = _proxy_seat(billed) if billed and billed != launch_email else None
-                if fresh is not None and fresh.token != inplace["tokens"].get(billed):
-                    inplace["hit"] = None
-                    if not _swapcall("answer", h, fresh, default=False):
-                        _swapcall("bind", fresh)
-                    inplace["tokens"][billed] = fresh.token
-                    return
-                if billed and billed != launch_email:
-                    # Not this token again (a renewed one is welcome): no in-place ping-pong.
-                    inplace["dead"][billed] = inplace["tokens"].get(billed)
-                landings = []
-                if _auto_switch_is_on():
-                    with ctx.locked():
-                        sel = choose(ctx.load_state(), tool, origin=billed, home=launch_email,
-                                     exclude=set(auth_failed) | ({billed} if billed else set()))
-                    if sel.available and sel.email:
-                        landings.append(sel.email)
-                landings.append(launch_email)   # the client's own login: always ours to go back to
-                for landing in landings:
-                    if (landing and landing != billed
-                            and _hop_in_place(landing, frm=billed) == HOPPED):
-                        return
-                if inplace["hit"] is not None:
-                    _swapcall("answer", inplace["hit"], None)
-                    inplace["hit"] = None
-
-            def _on_model_hit(h, billed: str | None) -> None:
-                """The borrowed seat's plan doesn't offer the model this session asked for. Back
-                home in place when the child's own seat is usable (the request is replayed
-                there). Otherwise the error goes through, and once the child is quiet it is
-                restarted on that seat's own login (resume), where Claude Code picks a model
-                the seat offers: once per seat per run."""
-                hit["handled"] = True   # a model error is not an exit-time quota signal
-                inplace["hit"] = h
-                said = inplace["model_said"]
-                away = bool(billed) and billed != launch_email
-                try:
-                    home_ok = away and _seat_usable(launch_email, frm=billed)
-                    if home_ok and _hop_in_place(launch_email, frm=billed, note="" if said else (
-                            f"{billed}'s plan doesn't offer this session's model — back on "
-                            f"{launch_email}, same session, no restart ✨")) == HOPPED:
-                        inplace["model_said"] = True
-                        return
-                except Exception:
-                    logging.getLogger(__name__).info("model fallback home failed", exc_info=True)
-                finally:
-                    if inplace["hit"] is not None:
-                        _swapcall("answer", inplace["hit"], None)
-                        inplace["hit"] = None
-                if away and billed not in inplace["model_done"]:
-                    inplace["model"] = billed
-                    if not said:
-                        inplace["model_said"] = True
-                        notify(f"{billed}'s plan doesn't offer this session's model — restarting "
-                               f"it on {billed}'s own login once it's quiet, resuming your work")
-
-            def _restart_ready(seat: str) -> bool:
-                """May the child restart on ``seat``'s own login (with resume) now? Only an
-                interactive session, only when that login can be loaded, and only when the child
-                is quiet: no request in flight or recent, no PTY output (a tool running inside
-                it redraws its spinner; an idle prompt prints nothing), no exec job."""
-                return not (claude_print or switches >= max_switches or not _quiet()
-                            or _exec_blocker() is not None or not _login_loadable(seat)
-                            or (tool == "claude" and not _capture_claude_resume()))
-
-            def _follow_maintain(frm: str | None, to: str) -> None:
-                """maintain() moved the proxy on its own (a borrowed token lapsing with no fresher
-                one): record the seat now billed exactly as any hop would."""
-                with ctx.locked():
-                    st = ctx.load_state()
-                    if st.get_seat(tool, to) is not None and st.active(tool) != to:
-                        switch(ctx, st, tool, to, sync=False, mirror=False, save=False)
-                        st.save()
-                if to != launch_email:
-                    inplace["hops"] += 1   # a third seat, chosen by the swap: still a hop
-                mark_session(ctx.data_dir, tool, to, home=launch_email, thread=_ledger_thread())
-                notify(f"{frm}'s login here is running out — {to} takes over, same session ✨")
-
-            def _tick_swap() -> bool:
-                hits = list(_swapcall("pending", default=()) or ())
-                while hits:
-                    h = hits.pop(0)
-                    if key_request is not None:
-                        _swapcall("answer", h, None)   # paid consent owns this child: decide nothing
-                    elif _on_hit(h):
-                        for rest in hits:
-                            _swapcall("answer", rest, None)   # the child is stopping for a restart
-                        return True
-                if key_request is not None:
-                    return False
-                before = running_seat()
-                # A handover is asked for afresh by every maintain(): None clears it.
-                # A third seat only while in place is on and its budget lasts (going home is
-                # always fine).
-                inplace["handover"] = _swapcall(
-                    "maintain", ctx,
-                    third_seat=(not inplace["off"]
-                                and inplace["hops"] < MAX_INPLACE_SWITCHES)) == "handover"
-                if running_seat() != before:
-                    _follow_maintain(before, running_seat())
-                seat = running_seat()
-                if inplace["model"] is not None:
-                    if inplace["model"] != seat:
-                        inplace["model"] = None   # moved on since: that seat's models don't matter
-                    elif _restart_ready(seat):
-                        inplace["model"] = None
-                        inplace["model_done"].add(seat)
-                        hit.update(reason="model", email=seat, active=seat, hard=False,
-                                   handled=True)
-                        return True
-                if not inplace["handover"] or seat == launch_email:
-                    return False
-                # The borrowed seat's token is running out and only a login can renew it. Going
-                # home is no restart at all, so it wins whenever the child's own seat is usable.
-                if _seat_usable(launch_email, frm=seat) \
-                        and _hop_in_place(launch_email, frm=seat) == HOPPED:
-                    return False
-                # Else restart the child on that seat's own login, once that is safe.
-                if not _restart_ready(seat):
-                    return False
-                hit.update(reason="handover", email=seat, active=seat, hard=False, handled=True)
-                return True
-
             def _quiet() -> bool:
+                """True when the child has been silent on the PTY and all Claude transcript files
+                (main session + subagents) have not been written to for HANDOVER_QUIET_S seconds."""
                 if time.monotonic() - tick["last_output"] < HANDOVER_QUIET_S:
                     return False
                 try:
-                    proxy = swap.proxy
-                    return proxy.in_flight() == 0 and proxy.idle_for() >= HANDOVER_QUIET_S
+                    threshold = time.time() - HANDOVER_QUIET_S
+                    return all(mtime <= threshold for mtime in _claude_transcripts(ctx).values())
                 except Exception:
-                    return False
+                    return True
 
             def _seat_usable(email: str, *, frm: str | None) -> bool:
                 with ctx.locked():
@@ -3286,56 +2905,7 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 except Exception:
                     return False   # e.g. a locked keychain: no restart into "not logged in"
 
-            def _proxy_trouble() -> bool:
-                """The proxy can't carry this child: a client in it refused the session
-                certificate, or the proxy never got through to the API. Hops away from home are
-                over for this run (each cause is handled once). If nothing of Claude Code's ever
-                went through, it is talking to nobody: restart it once, without the proxy, on the
-                same seat. An upstream that never once worked broke every request the child
-                sent, so it restarts the same way even after messages went through. A rejection
-                after a handshake that did succeed is some other tool in the session: never a
-                restart. Otherwise the child keeps running."""
-                expired = False
-                if not inplace["tls"] and _swapcall("tls_rejected", default=False):
-                    inplace["tls"] = True
-                    why = "tls"
-                    # A certificate that ran out (a session left open or asleep for long enough)
-                    # is refused by Claude Code itself, after handshakes that worked: restart it.
-                    expired = bool(_swapcall("ca_expired", default=False))
-                    inplace["expired"] = expired
-                    other_tool = not expired and (_swapcall("intercepts_ok", default=0) or 0) > 0
-                    if expired and (claude_fork or USER_INPUT.moved or not _engine_thread()[0]):
-                        # It may be in another conversation than the one a resume would open.
-                        inplace["off"] = True
-                        notify("claude: this session's certificate ran out, so it can't reach "
-                               "Anthropic any more. Quit it and resume the conversation you want.")
-                        return False
-                elif not inplace["upstream"] and _swapcall("upstream_failing", default=False):
-                    inplace["upstream"] = True
-                    why, other_tool = "upstream", False
-                else:
-                    return False
-                inplace["off"] = True
-                logging.getLogger(__name__).info("in-place switching off: %s", why)
-                if (not other_tool and not inplace["tls_restart"]
-                        and (why == "upstream" or expired
-                             or not _swapcall("proxy_used", default=False))):
-                    inplace["tls_restart"] = True
-                    hit.update(reason=why, email=launch_email, active=launch_email,
-                               hard=False, handled=True)
-                    return True
-                notify(f"{tool}: switching seats without a restart is off for this session "
-                       + ("(a tool in it doesn't accept the session certificate)" if why == "tls"
-                          else "(the switch can't reach Anthropic's API)"))
-                return False
-
             def _tick() -> bool:
-                try:
-                    if swap is not None and (_proxy_trouble() or _tick_swap()):
-                        return True
-                except Exception:
-                    # Belt and braces around the swap glue: whatever went wrong, the child lives.
-                    logging.getLogger(__name__).info("in-place tick failed", exc_info=True)
                 if key_request is not None:
                     answer = _poll_key()
                     if answer == "approved":
@@ -3404,7 +2974,7 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 return probe["target"] if probe["done"] else None
 
             def _engine_can_see_work() -> bool:
-                return tool != "claude" or (swap is not None and not inplace["off"] and tick["routed"])
+                return True
 
             def _engine_idle_blocker(at: float) -> str | None:
                 quiet = enginerestart.RESTART_QUIET_S
@@ -3415,14 +2985,12 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 if USER_INPUT.last_input is not None and at - USER_INPUT.last_input < quiet:
                     return "busy_input"
                 if tool == "claude":
-                    # Only the proxy can see a subagent working without a sound.
-                    if not _engine_can_see_work():
-                        return "not_routed"
                     try:
-                        if swap.proxy.in_flight() != 0 or swap.proxy.idle_for() < quiet:
-                            return "proxy_traffic"
+                        threshold = time.time() - quiet
+                        if any(mtime > threshold for mtime in _claude_transcripts(ctx).values()):
+                            return "transcript_busy"
                     except Exception:
-                        return "proxy_traffic"
+                        pass
                 return "descendants" if enginerestart.has_late_descendants(os.getpid()) else None
 
             def _claude_cwd_ambiguous() -> bool:
@@ -3615,13 +3183,6 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                     if reason is None:
                         return False
                     hit["handled"] = True
-                if reason == "limit" and not hard and tick["proxy_limit_at"] is not None \
-                        and time.monotonic() - tick["proxy_limit_at"] < TICK_BLOCK_S:
-                    # The proxy already saw this limit as a structured 429 and the heartbeat
-                    # decided it; the banner is only the child echoing the 429 passed through.
-                    hit["handled"] = True
-                    buf.clear()
-                    return False
                 if reason == "limit" and tick["healthy_at"] is not None \
                         and time.monotonic() - tick["healthy_at"] < PROBE_COOLDOWN_S:
                     # The child ITSELF just recorded near-empty windows in its rollout. Structured
@@ -3681,17 +3242,7 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
             if tool == "claude":
                 claude_exit_verifications.clear()
                 env = _claude_env(ctx, launch_email)
-                wake = {}
-                if swap is not None:
-                    # A new child holds this seat's own login: the proxy starts as passthrough.
-                    inplace["model"] = None   # a new child has already left the rejected model
-                    _swapcall("set_home", launch_email)
-                    routed = _swapcall("env", env)
-                    if routed is not None:   # else this child talks to the API directly
-                        env = routed
-                        wake = {"wake_fd": swap.wake_fd}
-                        tick["routed"] = True
-                status = spawn(argv, on_output, on_tick=_tick, env=env, **wake)
+                status = spawn(argv, on_output, on_tick=_tick, env=env)
                 _sync_claude_home(launch_email)
                 _capture_claude_resume()
             elif exec_job is not None:
@@ -3774,34 +3325,6 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 notify(f"claude: {launch_email} was signed out of this session — restored its "
                        f"login, resuming your work ✨")
                 relaunch_seat = launch_email
-                switches += 1
-                resuming = True
-                continue
-
-            if hit["reason"] in ("tls", "upstream"):
-                # Claude Code would not accept the session certificate, or the proxy never got
-                # through: nothing it sent ever arrived. Same seat, now without the proxy — once
-                # per run. A session with a transcript resumes; a brand-new one has nothing to
-                # resume, so it starts again exactly as the user launched it.
-                resuming = _claude_resumable()
-                notify("claude: restarted this session without seat switching because "
-                       + (("its session certificate ran out" if inplace.get("expired")
-                           else "Claude Code didn't accept the session certificate")
-                          if hit["reason"] == "tls" else "the switch couldn't reach Anthropic's API")
-                       + (", resuming your work ✨" if resuming else " ✨"))
-                _swapcall("stop")
-                swap = None
-                relaunch_seat = launch_email
-                continue
-
-            if hit["reason"] in ("handover", "model"):
-                # The child ran on a borrowed seat whose token only that seat's own login can renew
-                # (or whose plan lacks the session's model: said when it was refused): same
-                # session, now launched on that seat. It counts against the relaunch budget.
-                if hit["reason"] == "handover":
-                    notify(f"claude: moving this session onto {hit['email']}'s own login, "
-                           f"resuming your work ✨")
-                relaunch_seat = hit["email"]
                 switches += 1
                 resuming = True
                 continue
@@ -3903,12 +3426,14 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                                f"resuming your work ✨")
                         switches += 1
                         resuming = True
+                        auto_continue = True
                         continue
                     if dec.action == "give_up" and dec.unlocks_at:
                         # (``and dec.unlocks_at`` stays: a timestamp-less give_up here means the
                         # exit was NOT a limit — surface the child's own exit code, never wait.)
                         if _wait_and_activate():
                             resuming = True
+                            auto_continue = True
                             continue
                         # A revoked active seat is not "resting" — saying so implies waiting will fix
                         # it. Name the real problem so the user knows to sign in / re-subscribe.
@@ -3961,13 +3486,9 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                    f"your work's coming with you ✨")
             switches += 1
             resuming = True
+            auto_continue = True
             continue
     finally:
-        if swap is not None:
-            try:
-                swap.stop()
-            except Exception:
-                pass
         if kinds is not None:
             try:
                 # A session that ended no longer needs the move it (or a click for it) asked about.

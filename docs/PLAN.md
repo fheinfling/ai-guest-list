@@ -88,18 +88,16 @@
 ### Live session limit signals (`acctsw/rollout.py`, `acctsw/launcher.py`)
 
 1. **Codex rollout watcher (`RolloutWatcher`):** Finds a rollout under `~/.codex/sessions/` by comparing file mtimes before and after spawning and matching `session_meta.cwd`. Ambiguous matches are tracked as such; a single changed file with a different cwd is a provisional fallback. It classifies `token_count.rate_limits.primary` / `secondary` windows whose `used_percent >= LIMIT_PCT` (`100.0`), a non-empty `rate_limit_reached_type`, `spend_control_reached`, and `task_complete.error.codex_error_info` equal to `usage_limit_exceeded` or `rate_limit_exceeded`.
-2. **Claude per-session proxy:** Emits `Hit` records for HTTP `401` (auth) and `429` with `anthropic-ratelimit-unified-status: rejected` (usage limit) in `acctsw/seatproxy.py`. Other `429` responses are treated as transient. `~/.claude/projects/*/*.jsonl` is read for resume session IDs, not limit detection.
+2. **Claude stdout watcher:** Detects `5-hour limit reached`, `usage limit reached`, `Not logged in`, and `no longer entitled` banners in child output. `~/.claude/projects/*/*.jsonl` is read for resume session IDs.
 3. **Shared state poll (`_tick_state`):** Every ~2s, the supervisor checks for state changes, including a current seat rested with `limited_until` and `limit_source` of `usage` / `hard`, or a user-initiated `manual_switch`.
 
 ---
 
 ## 5. Switching, Session Continuity & Guards
 
-### Claude Code: in-place proxy switching (`acctsw/seatproxy.py`, `acctsw/sessionca.py`, `acctsw/seatswap.py`)
+### Claude Code: restart + resume (`acctsw/launcher.py`)
 
-For eligible sessions, `cl` starts a loopback HTTPS proxy (`127.0.0.1:0`) gated by a per-session random Basic `Proxy-Authorization` secret (`acctsw:<secret>`) and an ephemeral EC P-256 certificate authority (`SessionCA`) constrained by `basicConstraints=critical,CA:TRUE,pathlen:0` and `nameConstraints=critical,permitted;DNS.0=api.anthropic.com`. The CA certificate is trusted only by the child process via environment variables (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, etc.) in a `0700` temp directory, and private key files (`ca.key`, `leaf.key`) are unlinked immediately after loading into the in-memory `ssl.SSLContext`. `in_place_switch` is forced True; per-session environment and routing-policy guards still apply.
-
-For `POST /v1/messages` and `POST /v1/messages/count_tokens` carrying Claude Code OAuth bearer headers, `SeatProxy` injects the currently bound seat's OAuth access token; all other hosts use a blind byte tunnel. For an eligible, approved limit or manual switch, the supervisor can swap the bound seat in memory (`seatswap.py`) so the live Claude Code session moves without restarting. If in-place switching cannot serve an approved limit or crossing hop, it can fall back to terminating the child and resuming with `claude --resume <session-uuid>` when the session can be identified.
+For an approved rate-limit/auth/revoked hop or manual switch, `cl` terminates the child (SIGTERM then SIGKILL if needed), then relaunches `claude --resume <session-uuid>` with `CLAUDE_CONFIG_DIR` pointing at the landing seat's home. When the hop is limit- or auth-driven, `"continue"` is appended as a positional argument so Claude Code resumes the interrupted task immediately. `~/.claude/projects/*/*.jsonl` is scanned for session IDs; for transcript/subagent activity, transcript file mtimes determine whether the session is quiet enough to hand over.
 
 ### Codex CLI & `codex exec`: restart + resume (`acctsw/launcher.py`, `acctsw/codexexec.py`)
 
@@ -107,17 +105,16 @@ For `POST /v1/messages` and `POST /v1/messages/count_tokens` carrying Claude Cod
 - **Unattended `codex exec` (`acctsw/codexexec.py`):** Runs over pipes (`pipe_spawn`, no PTY), claims its rollout `session_meta.id` via `session.claim_thread`, and on limit restarts with `codex exec resume <thread_id>`.
 - **Codex desktop app (`Codex.app`):** Reads `~/.codex/auth.json`. When the menubar poll detects a confirmed limit on the active Codex seat, it swaps `~/.codex/auth.json` to the next healthy seat; if `restart_app` is enabled, it gracefully quits and relaunches `Codex.app`.
 
-### Seat selection & crossing guards (`acctsw/selection.py`, `acctsw/seatkind.py`, `acctsw/seattier.py`)
+### Seat selection & crossing guards (`acctsw/selection.py`, `acctsw/seatkind.py`)
 
 - **Selection (`selection.choose`):** Selection filters caller exclusions, unapproved crossings, seats with `auth_error`, usage `forbidden`, or `signin.signed_out`; it keeps the active seat if available, otherwise takes the first available seat in store order. If all eligible seats are resting, it returns the one with the earliest `limited_until` and reports that unlock time. There is no stored selection preference.
 - **Business ↔ Personal guard (`seatkind.py`):** Crossing between a business plan (`business`, `team`, `enterprise`, `edu`, `education`) and a personal plan (`plus`, `pro`, `max`, `free`), or moving when either kind is unknown, requires approval and can raise a `pending_crossings` prompt in the popover unless `crossing_auto` is enabled or that direction is already approved. Returning to a session's home seat is exempt. A manual click does not bypass this session guard.
-- **Cross-tier in-place switching (`seattier.py`):** Moving a running Claude session across known different plan tiers (e.g. Max ↔ Pro/Team) needs no per-pair question: `in_place_cross_tier` is forced True. Legacy approval/request records remain compatible, but no new tier question opens and old requests are hidden. Business/personal crossing approval still applies independently.
 
 ### Idle engine self-restart (`acctsw/enginerestart.py`)
 
-The supervisor checks the store's newer writer stamp (`enginerestart.newer_writer`) and confirms that `~/.local/bin/acctsw` resolves to a newer engine (`enginerestart.target_engine`). For a session that can safely restart, it waits for 65 minutes without user input, child output, or Claude proxy activity (`RESTART_QUIET_S = 3900.0`), with no unsent draft (`InputTracker`) or descendant tool processes (`has_late_descendants`). Once the app is running and the remaining resume guards pass, `acctsw/cli.py` uses `os.execvpe` to become `~/.local/bin/acctsw run <tool> …` with the captured resume arguments. `engine_restart` is forced True; the idle and resume safety checks still apply.
+The supervisor checks the store's newer writer stamp (`enginerestart.newer_writer`) and confirms that `~/.local/bin/acctsw` resolves to a newer engine (`enginerestart.target_engine`). For a session that can safely restart, it waits for 65 minutes without user input, child output, or transcript activity (`RESTART_QUIET_S = 3900.0`), with no unsent draft (`InputTracker`) or descendant tool processes (`has_late_descendants`). Once the app is running and the remaining resume guards pass, `acctsw/cli.py` uses `os.execvpe` to become `~/.local/bin/acctsw run <tool> …` with the captured resume arguments. `engine_restart` is forced True; the idle and resume safety checks still apply.
 
-The user decision on 2026-11-20 makes `engine_restart`, `in_place_switch`, `in_place_cross_tier`, `keep_warm`, and `notify` permanent. `State.load` overrides stored False values, and saves retain the True keys so older engines still running in terminals read the same values. The UI exposes only `auto_switch`, `crossing_auto`, `key_fallback`, `confirm_key_switch`, `supervise_shell`, and `restart_app`. Notifications are always sent; users mute the app in macOS System Settings > Notifications.
+The user decision on 2026-11-20 makes `engine_restart`, `keep_warm`, and `notify` permanent. `State.load` overrides stored False values, and saves retain the True keys so older engines still running in terminals read the same values. The UI exposes only `auto_switch`, `crossing_auto`, `key_fallback`, `confirm_key_switch`, `supervise_shell`, and `restart_app`. Notifications are always sent; users mute the app in macOS System Settings > Notifications.
 
 ---
 

@@ -74,7 +74,7 @@ def test_two_concurrent_supervisors_and_hop_preserve_each_others_items_and_resum
             transcript.write_text(json.dumps({"sessionId": "ours", "cwd": os.getcwd()}) + "\n")
             assert output(b"5-hour limit reached\n"), (messages, ctx.load_state().accounts("claude"))
             return 1
-        assert argv[-2:] == ["--resume", "ours"]
+        assert argv[-3:-1] == ["--resume", "ours"]
         assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
         return 0
     def get(url, headers, timeout):
@@ -183,7 +183,7 @@ def test_resume_forms_hop_to_the_exact_changed_transcript(ctx, args):
             (root / "other-cwd.jsonl").write_text(json.dumps({"sessionId": "other", "cwd": "/other"}) + "\n")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", "our-id"]
+        assert argv == ["claude", "--resume", "our-id", "continue"]
         assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
@@ -230,7 +230,7 @@ def test_postexit_hop_resolves_continue_session_and_saves_settings(ctx):
             value["mcpServers"] = {"added": {"command": "run"}}
             config.write_text(json.dumps(value))
             return 3
-        assert argv == ["claude", "--resume", "our-id"]
+        assert argv == ["claude", "--resume", "our-id", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", ["--continue"], spawn=spawn, get=get) == 0
@@ -331,7 +331,7 @@ def test_a_known_session_id_cannot_be_replaced_by_another_tabs_transcript(ctx, a
             (root / "other.jsonl").write_text(json.dumps({"sessionId": "other", "cwd": os.getcwd()}) + "\n")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", "ours"]
+        assert argv == ["claude", "--resume", "ours", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", args, spawn=spawn, get=get) == 0
@@ -434,7 +434,7 @@ def test_resume_picker_and_equal_signs_preserve_the_selected_session(ctx, args, 
             (root / "picked.jsonl").write_text(json.dumps({"sessionId": "picked", "cwd": os.getcwd()}) + "\n")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", expected]
+        assert argv == ["claude", "--resume", expected, "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", args, spawn=spawn, get=get) == 0
@@ -485,8 +485,46 @@ def test_continue_session_is_pinned_before_later_tabs_append_after_exit(ctx, mon
             (root / "ours.jsonl").write_text(json.dumps({"sessionId": "ours", "cwd": os.getcwd()}) + "\n")
             race["exited"] = True
             return 3
-        assert argv == ["claude", "--resume", "ours"]
+        assert argv == ["claude", "--resume", "ours", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", ["--continue"], spawn=spawn, get=get) == 0
     assert len(calls) == 2
+
+
+def test_click_while_claude_is_busy_waits_for_quiet_then_resumes_without_continue(ctx, monkeypatch):
+    """A click must not be dropped while Claude works: it waits for a quiet child, then restarts
+    on the clicked seat and resumes — without the automatic "continue" that limit hops send."""
+    setup(ctx)
+    monkeypatch.setattr(L, "HANDOVER_QUIET_S", 3600.0)   # child counts as busy
+    root = ctx._claude_real / "projects" / "p"
+    root.mkdir(parents=True)
+    messages = []
+    calls = []
+
+    def click():
+        with ctx.locked():
+            switch(ctx, ctx.load_state(), "claude", "b@test", manual=True)
+
+    def spawn(argv, output, on_tick=None, *, env=None):
+        calls.append(argv)
+        if len(calls) == 1:
+            (root / "ours.jsonl").write_text(
+                json.dumps({"sessionId": "our-id", "cwd": os.getcwd()}) + "\n")
+            click()
+            assert not on_tick()            # busy: the click waits instead of stopping
+            assert not on_tick()            # still busy: still waiting, not re-notified
+            monkeypatch.setattr(L, "HANDOVER_QUIET_S", 0.0)
+            os.utime(root / "ours.jsonl", (0, 0))
+            assert on_tick()                # quiet now: the waiting click is taken
+            return -15
+        # Resumes the pinned session; a click is not a limit hop, so no "continue" is sent.
+        assert argv[:2] == ["claude", "--resume"] and len(argv) == 3
+        assert L.AUTO_CONTINUE_PROMPT not in argv
+        assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
+        return 0
+
+    get = lambda *a: (200, claude_ok_body(five=10))
+    assert L.run(ctx, "claude", [], spawn=spawn, get=get, notify=messages.append) == 0
+    assert len(calls) == 2
+    assert sum("once it's idle" in m for m in messages) == 1

@@ -143,7 +143,7 @@ def test_fork_flag_without_resume_preserves_fresh_session_and_can_hop(ctx):
             assert argv == ["claude", *args]
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", "fresh"]
+        assert argv == ["claude", "--resume", "fresh", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", args, spawn=spawn, get=get) == 0

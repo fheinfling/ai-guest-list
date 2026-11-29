@@ -37,8 +37,9 @@
 - **Every seat at a glance.** Live 5-hour and weekly headroom for each Codex and Claude
   subscription, read from the official usage endpoints, with reset times and which seat is next.
 - **Your session keeps going.** When a seat hits its limit or its login dies, a supervised
-  `codex` / `claude` continues on the next seat of the same tool: Claude in place without a restart,
-  Codex via `codex resume`. You can also move a session to any seat by hand.
+  `codex` / `claude` restarts on the next seat of the same tool and resumes the conversation
+  (`claude --resume` plus an automatic "continue", `codex resume`). You can also move a session to
+  any seat by hand.
 - **Work and personal stay apart.** Moving between a Team/Business seat and a personal one asks
   first, every time, unless you turn that off.
 - **API keys as seats.** Add an OpenAI, Anthropic, OpenRouter or Langdock key (or any

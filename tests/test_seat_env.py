@@ -1,22 +1,55 @@
-"""Engine entry points undo only the proxy/CA environment installed by SeatSwap."""
+"""Engine entry points undo only the proxy/CA environment installed by SeatSwap.
+
+The in-place seat proxy (SeatSwap) is gone, but terminals started by an older engine still
+carry its environment; every entry point must keep shedding it. ``seat_env`` below is a frozen
+copy of the legacy writer, so these tests describe exactly what such a terminal inherits.
+"""
+import hashlib
 import json
-from types import SimpleNamespace
 
 import pytest
 
-from acctsw import cli, engine, procenv, seatswap
+from acctsw import cli, engine, procenv
+from acctsw.procenv import SEAT_ENV_MARKER
 from app import menubar
 
 PROXY = "http://acctsw:seat-secret@127.0.0.1:50024"
 CA_VARS = ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
 
 
+API_HOST = "api.anthropic.com"
+
+
+def _routes_api(entry):
+    host = entry.strip().lower()
+    if host.startswith("[") or host.count(":") > 1:
+        return False
+    host = host.split(":", 1)[0].lstrip("*").lstrip(".")
+    return bool(host) and (API_HOST == host or API_HOST.endswith("." + host))
+
+
 def seat_env(base, *, proxy=PROXY):
-    swap = object.__new__(seatswap.SeatSwap)
-    swap.proxy_url = proxy
-    swap.ca = SimpleNamespace(bundle_paths=lambda env: {
-        key: f"/tmp/acctsw-ca-session/{key}.pem" for key in CA_VARS})
-    return swap.env(base)
+    """The environment the removed SeatSwap.env() gave a proxied Claude child (frozen copy)."""
+    base = dict(base)
+    procenv.shed_seat_env(base)
+    out = dict(base)
+    overrides = {"HTTPS_PROXY": proxy, "https_proxy": proxy}
+    overrides.update({key: f"/tmp/acctsw-ca-session/{key}.pem" for key in CA_VARS})
+    out.update(overrides)
+    parts = []
+    for name in ("NO_PROXY", "no_proxy"):
+        for item in str(out.get(name) or "").split(","):
+            item = item.strip()
+            if item and item not in parts and not _routes_api(item):
+                parts.append(item)
+    parts += [h for h in ("127.0.0.1", "localhost") if h not in parts]
+    overrides["NO_PROXY"] = overrides["no_proxy"] = ",".join(parts)
+    out.update(overrides)
+    out[SEAT_ENV_MARKER] = json.dumps({
+        name: {"original": base.get(name), "digest": hashlib.sha256(value.encode()).hexdigest()}
+        for name, value in overrides.items()
+    })
+    return out
 
 
 @pytest.mark.parametrize("base", [{"PATH": "/bin"}, {
@@ -97,15 +130,6 @@ def test_app_sheds_before_even_checking_native_dependencies(monkeypatch):
     assert inherited == {"PATH": "/bin"}
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_upstream_proxy_never_chains_to_an_inherited_seat_proxy(legacy):
-    inherited = ({"HTTPS_PROXY": PROXY} if legacy
-                 else seat_env({"HTTPS_PROXY": "http://proxy.corp:8080"}))
-    before = dict(inherited)
-    assert seatswap._upstream_proxy(inherited) == (None if legacy else "http://proxy.corp:8080")
-    assert inherited == before
-
-
 def test_update_helper_gets_explicitly_shed_environment(monkeypatch):
     inherited = seat_env({"HTTPS_PROXY": "http://proxy.corp:8080", "PYTHONHOME": "/bundle/python"})
     monkeypatch.setattr(menubar.os, "environ", inherited)
@@ -132,45 +156,6 @@ def test_nested_child_sheds_back_to_the_users_proxy():
     assert procenv.shed_seat_env(child) is True
     assert child == base
     assert outer == before
-
-
-def test_child_no_proxy_keeps_user_hosts_and_loopback_but_routes_anthropic():
-    child = seat_env({"NO_PROXY": "internal.corp,api.anthropic.com,.anthropic.com",
-                      "no_proxy": "lower.corp,*.anthropic.com,API.Anthropic.COM:443"})
-    expected = {"internal.corp", "lower.corp", "127.0.0.1", "localhost"}
-    for key in ("NO_PROXY", "no_proxy"):
-        assert set(child[key].split(",")) == expected
-
-
-def test_nested_swap_reuses_preflight_verdict_for_the_users_environment(ctx):
-    base = {"HTTPS_PROXY": "http://proxy.corp:8080", "NO_PROXY": "internal.corp",
-            "no_proxy": "lower.corp", "SSL_CERT_FILE": "/corp/full.pem",
-            "NODE_EXTRA_CA_CERTS": "/corp/node.pem"}
-    calls = []
-
-    def preflight():
-        calls.append(True)
-        assert len(calls) == 1, "nested sessions must reuse the clean environment's verdict"
-        return None
-
-    def proxy():
-        return SimpleNamespace(start=lambda: PROXY, stop=lambda: None, preflight=preflight)
-
-    clean = seatswap.SeatSwap(ctx, proxy=proxy(), environ=base)
-    try:
-        assert clean.preflight() is None
-        inherited = seat_env(base)
-        before = dict(inherited)
-        nested = seatswap.SeatSwap(ctx, proxy=proxy(), environ=inherited)
-        try:
-            assert nested.upstream_proxy == base["HTTPS_PROXY"]
-            assert nested.preflight() is None
-            assert calls == [True]
-            assert inherited == before
-        finally:
-            nested.stop()
-    finally:
-        clean.stop()
 
 
 @pytest.mark.parametrize("environ, expected", [

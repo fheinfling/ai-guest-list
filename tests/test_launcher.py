@@ -1181,7 +1181,7 @@ def test_run_claude_resume_uses_exact_session_id(ctx):
     rc = run(ctx, "claude", [], spawn=spawn, get=get, notify=lambda m: None)
     assert rc == 0
     session_id = spawn.calls[0][spawn.calls[0].index("--session-id") + 1]
-    assert spawn.calls[1][-2:] == ["--resume", session_id]
+    assert spawn.calls[1][-3:-1] == ["--resume", session_id]
 
 
 def test_run_claude_waits_then_starts_original_invocation_when_all_seats_resting(ctx):

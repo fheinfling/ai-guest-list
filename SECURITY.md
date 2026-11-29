@@ -30,16 +30,6 @@ In scope:
   disabling Codex shell snapshots (`shell_snapshot = false` and `shell_environment_policy`) and
   scrubbing Claude subprocess environments (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`), and redacting
   echoed keys from catalog caches (`pricing.json`), errors, and UI state.
-- Per-session local HTTPS proxy & ephemeral CA (`acctsw/seatproxy.py`, `acctsw/sessionca.py`) —
-  used for in-place Claude Code seat switching: loopback-only binding (`127.0.0.1:0`), per-session
-  random Basic `Proxy-Authorization` secret (`acctsw:<secret>`), ephemeral EC P-256 CA (`SessionCA`)
-  constrained with `basicConstraints=critical,CA:TRUE,pathlen:0` and
-  `nameConstraints=critical,permitted;DNS.0=api.anthropic.com`, trusted only by that child process
-  via environment variables in a `0700` temp directory (never added to the macOS Keychain) with
-  private keys (`ca.key`, `leaf.key`) unlinked from disk immediately after loading into the
-  in-memory `ssl.SSLContext`, and bearer-token replacement restricted to `POST /v1/messages` and
-  `POST /v1/messages/count_tokens` carrying Claude Code OAuth headers (other hosts use a blind byte
-  tunnel; tokens stay in memory and log only as `sha256[:10]`).
 - The in-app updater (`acctsw/updater.py`, `scripts/update-requirement.txt`) — redirect host
   allowlisting, zip traversal/symlink containment, SHA-256 verification against `latest.json`,
   designated-requirement `codesign` verification, Gatekeeper assessment, `Info.plist` checks, and

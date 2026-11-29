@@ -83,7 +83,7 @@ def shed_seat_env(environ: MutableMapping[str, str]) -> bool:
         if environ.get(name) in proxies:
             environ.pop(name, None)
             changed = True
-    from .sessionca import TEMP_DIR_PREFIX
+    TEMP_DIR_PREFIX = "acctsw-ca-"  # inlined from the removed sessionca module
     for name in SEAT_CA_VARS:
         value = environ.get(name)
         if value and Path(value).parent.name.startswith(TEMP_DIR_PREFIX):
