@@ -42,8 +42,8 @@
 - **Work and personal stay apart.** Moving between a Team/Business seat and a personal one asks
   first, every time, unless you turn that off.
 - **API keys as seats.** Add an OpenAI, Anthropic, OpenRouter or Langdock key (or any
-  Responses-API endpoint) and it drives Codex or Claude Code at pay-per-token rates: as a fallback
-  when every subscription is resting, or pinned to one terminal on purpose, e.g. a specific model or
+  Responses-API endpoint) and it drives Codex or Claude Code at pay-per-token rates: offered as a
+  fallback once every subscription seat of that tool is resting, or pinned to one terminal on purpose, e.g. a specific model or
   Langdock's EU route (`cx --key <seat>`). Paid use is off by default, asks before it starts and one
   switch stops it. It does not cap your spend.
 - **Claude Code and Codex stay up to date.** Every six hours the app updates each CLI through the
