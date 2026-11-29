@@ -34,8 +34,9 @@
 
 ## What it does
 
-- **Every seat at a glance.** Live 5-hour and weekly headroom for each Codex and Claude
-  subscription, read from the official usage endpoints, with reset times and which seat is next.
+- **Every seat at a glance.** 5-hour and weekly headroom for each Codex and Claude subscription,
+  with reset times and which seat is next. Claude's numbers come from Claude Code itself while a
+  session runs on the seat; a parked seat shows its last known reading.
 - **Your session keeps going.** When a seat hits its limit or its login dies, a supervised
   `codex` / `claude` restarts on the next seat of the same tool and resumes the conversation
   (`claude --resume` plus an automatic "continue", `codex resume`). You can also move a session to

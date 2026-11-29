@@ -3,7 +3,7 @@ import json
 import os
 from pathlib import Path
 from datetime import timedelta
-from acctsw.util import iso, now
+from acctsw.util import iso, now, parse_iso
 
 import pytest
 
@@ -538,3 +538,70 @@ def test_click_while_claude_is_busy_waits_for_quiet_then_resumes_without_continu
     assert L.run(ctx, "claude", [], spawn=spawn, get=get, notify=messages.append) == 0
     assert len(calls) == 2
     assert sum("once it's idle" in m for m in messages) == 1
+
+
+def _limit_row(reset_epoch):
+    return json.dumps({"type": "assistant", "timestamp": iso(now()), "isApiErrorMessage": True,
+                       "error": "rate_limit", "apiError": "usage_limit_reached",
+                       "apiErrorStatus": 429,
+                       "quotaLimits": {"status": "rejected", "resetsAt": reset_epoch,
+                                       "rateLimitType": "five_hour"}}) + "\n"
+
+
+def test_limit_row_in_this_sessions_transcript_hops_and_continues(ctx):
+    """The structured limit row in the child's OWN transcript is enough to hop — no banner,
+    no usage call — and the resumed session gets the automatic "continue"."""
+    setup(ctx)
+    root = ctx._claude_real / "projects" / "p"
+    root.mkdir(parents=True)
+    reset = int((now() + timedelta(hours=2)).timestamp())
+    calls = []
+    homes = []
+
+    def spawn(argv, output, on_tick=None, *, env=None):
+        calls.append(argv)
+        homes.append(env["CLAUDE_CONFIG_DIR"])
+        if len(calls) == 1:
+            sid = argv[argv.index("--session-id") + 1]
+            (root / f"{sid}.jsonl").write_text(
+                json.dumps({"sessionId": sid, "cwd": os.getcwd()}) + "\n" + _limit_row(reset))
+            assert on_tick()
+            return -15
+        assert argv[-1] == L.AUTO_CONTINUE_PROMPT
+        return 0
+
+    get = lambda *a: pytest.fail("no network call may confirm a Claude limit")
+    assert L.run(ctx, "claude", [], spawn=spawn, get=get) == 0
+    assert len(calls) == 2
+    first = next(e for e in ("a@test", "b@test") if str(ctx.claude_home(e)) == homes[0])
+    assert homes[1] != homes[0]
+    seat = ctx.load_state().get_seat("claude", first)
+    assert parse_iso(seat["limited_until"]).timestamp() == pytest.approx(reset, abs=1)
+
+
+def test_another_sessions_limit_row_on_the_same_seat_is_not_this_childs_transcript(ctx):
+    """A second terminal's transcript must never be followed as if it were this child's."""
+    setup(ctx)
+    root = ctx._claude_real / "projects" / "p"
+    root.mkdir(parents=True)
+    other = root / "other-session.jsonl"
+    active = ctx.load_state().active("claude")
+    seat_dir = ctx.data_dir / "claude-usage" / L._seat_id_for(ctx, active)
+    seat_dir.mkdir(parents=True)
+    # The other session's recording is the seat's newest reading and points at its transcript.
+    (seat_dir / "other-session.json").write_text(json.dumps({
+        "session_id": "other-session", "transcript_path": str(other),
+        "recorded_at": now().timestamp() + 5, "rate_limits": {}}))
+    calls = []
+
+    def spawn(argv, output, on_tick=None, *, env=None):
+        calls.append(argv)
+        sid = argv[argv.index("--session-id") + 1]
+        (root / f"{sid}.jsonl").write_text(json.dumps({"sessionId": sid}) + "\n")
+        other.write_text(_limit_row(int((now() + timedelta(hours=1)).timestamp())))
+        assert not on_tick()
+        assert not on_tick()
+        return 0
+
+    assert L.run(ctx, "claude", [], spawn=spawn, get=lambda *a: (0, "")) == 0
+    assert len(calls) == 1

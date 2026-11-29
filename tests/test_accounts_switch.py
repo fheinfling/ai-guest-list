@@ -349,3 +349,27 @@ def test_parked_terminal_keeps_its_health_and_session(ctx, monkeypatch, health):
     counts = acct.status(ctx, state, at)["counts"]
     assert counts == {"resting": int(health in ("resting", "queued")),
                       "ready": 1 + int(health == "ready")}
+
+
+def test_parked_claude_seat_keeps_its_last_reading_as_approximate(ctx):
+    """Claude seats are read only while a session runs on them; an hours-old reading stays
+    visible as a last known value instead of being hidden as unknown. Codex keeps its rule."""
+    from datetime import timedelta
+    from acctsw.util import iso, now
+    for tool, blob in (("claude", make_claude_blob()), ("codex", make_codex_blob("codex@x.com"))):
+        ctx.cred[tool].set_live(blob)
+        acct.add(ctx, ctx.load_state(), tool, email=f"{tool}@x.com")
+    state = ctx.load_state()
+    old = iso(now() - timedelta(hours=3))
+    for tool in ("claude", "codex"):
+        state.get_seat(tool, f"{tool}@x.com")["usage"] = {
+            "ok": True, "fetched_at": old,
+            "windows": {"5h": {"used_pct": 40.0, "resets_at": iso(now() + timedelta(hours=1))}}}
+    claude, = acct.list_seats(state, "claude")
+    codex, = acct.list_seats(state, "codex")
+    assert claude["usage_unknown"] is False and claude["usage_stale"] is True
+    assert codex["usage_unknown"] is True
+    fresh = iso(now() - timedelta(seconds=30))
+    state.get_seat("claude", "claude@x.com")["usage"]["fetched_at"] = fresh
+    claude, = acct.list_seats(state, "claude")
+    assert claude["usage_stale"] is False

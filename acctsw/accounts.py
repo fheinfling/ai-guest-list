@@ -283,8 +283,14 @@ def _signin_view(seat: dict, at: datetime) -> tuple[bool, datetime | None, bool]
     return signed_out, expires, left is not None and 0 < left <= SIGNIN_WARN_S
 
 
+# Claude readings arrive only while a session runs on the seat (its status line), so a parked
+# seat's last reading is routinely hours old. Show it as a last known value ("~") instead of
+# hiding it; it turns approximate once it is this old.
+CLAUDE_READING_STALE_S = 300
+
+
 def _seat_view(seat: dict, *, active: bool, at: datetime,
-               active_session: dict | None = None) -> dict[str, Any]:
+               active_session: dict | None = None, tool: str | None = None) -> dict[str, Any]:
     until = parse_iso(seat.get("limited_until"))
     limited = until is not None and until > at
     usage = seat.get("usage") or {}
@@ -315,9 +321,11 @@ def _seat_view(seat: dict, *, active: bool, at: datetime,
         "in_session": in_session,
         "session_started_at": active_session.get("started_at") if in_session else None,
         "usage_fetched_at": usage.get("fetched_at") if fetched_at else None,
-        "usage_stale": bool(usage.get("stale")),
+        "usage_stale": bool(usage.get("stale")) or (
+            tool == "claude" and usage_age_s is not None and usage_age_s > CLAUDE_READING_STALE_S),
         "usage_age_s": usage_age_s,
-        "usage_unknown": usage_age_s is not None and usage_age_s > MAX_TRUSTED_AGE_S,
+        "usage_unknown": (tool != "claude" and usage_age_s is not None
+                          and usage_age_s > MAX_TRUSTED_AGE_S),
         "usage5h": _usage_pct(seat, "5h"),
         "usageWeek": _usage_pct(seat, "weekly"),
         "usage": usage or None,
@@ -404,7 +412,7 @@ def list_seats(state: State, tool: str, at: datetime | None = None,
             running.setdefault(s["email"], []).append(s)
     seats = [
         _seat_view(seat, active=(email == active), at=at,
-                   active_session=session.newest_session(running.get(email, [])))
+                   active_session=session.newest_session(running.get(email, [])), tool=tool)
         for email, seat in state.accounts(tool).items()
     ]
     _assign_statuses(seats)

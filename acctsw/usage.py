@@ -1,18 +1,14 @@
 """Read live usage / rate-limit windows for each seat.
 
-Endpoints (see docs/PLAN.md):
-  - Codex/ChatGPT: GET https://chatgpt.com/backend-api/wham/usage
-      Authorization: Bearer <access_token>, ChatGPT-Account-Id: <account_id>
-  - Claude:        GET https://api.anthropic.com/api/oauth/usage
-      Authorization: Bearer <access_token>, anthropic-beta: oauth-2025-04-20,
-      User-Agent: claude-code/<version>   (else 401 / aggressive 429)
+Codex is read from its usage endpoint (see docs/PLAN.md):
+  GET https://chatgpt.com/backend-api/wham/usage
+  Authorization: Bearer <access_token>, ChatGPT-Account-Id: <account_id>
+The exact JSON field names are not officially documented, so the parser is DEFENSIVE and degrades
+gracefully.
 
-The exact JSON field names are not officially documented, so the parsers are DEFENSIVE: they
-look for utilization/percent + reset/resets_at under 5h and weekly buckets, and degrade gracefully.
-Claude's field shape is CONFIRMED live (2026-07-24): ``GET /api/oauth/usage`` returns ``utilization``
-(and ``limits[].percent``) as USED percent — e.g. ``five_hour.utilization: 24.0`` means 24% used —
-under ``five_hour`` (5h) and ``seven_day`` (weekly). So ``used_pct = utilization`` is correct: there
-is NO inversion. The fixtures below encode this confirmed shape plus fallbacks (regression-tested).
+Claude is never read over the network: Claude Code's own status line reports each session's
+5-hour and weekly windows, recorded per seat by ``acctsw statusline`` and turned into the same
+``Usage`` shape by ``claudeusage``.
 
 Network access is injected (``get`` parameter) so unit tests never hit the wire.
 """
@@ -784,8 +780,6 @@ def fetch_codex(token: str | None, account_id: str | None, *,
     return u
 
 
-# fetch_claude removed in step 3 (compliance/3-local-readings).
-# Claude usage comes from local status-line recordings; see acctsw/claudeusage.py.
 
 
 # --- orchestration: refresh into state (cache + backoff + limit flagging) ----------------------

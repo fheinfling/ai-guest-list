@@ -46,7 +46,7 @@ import threading
 import time
 import tty
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 from uuid import uuid4
@@ -295,6 +295,22 @@ def _seat_id_for(ctx: Context, email: str | None) -> str | None:
         return None
 
 
+def _claude_session_transcript(ctx: Context, email: str | None, session_id: str):
+    """The JSONL of Claude session *session_id*: from its own status-line recording when there is
+    one, else found under the shared projects tree. None until Claude Code has written it."""
+    seat_id = _seat_id_for(ctx, email)
+    if seat_id:
+        try:
+            rec = json.loads((ctx.data_dir / "claude-usage" / seat_id / f"{session_id}.json")
+                             .read_bytes())
+            tp = rec.get("transcript_path")
+            if isinstance(tp, str) and tp.startswith("/") and Path(tp).is_file():
+                return Path(tp)
+        except (OSError, ValueError, AttributeError):
+            pass
+    return claudetranscript.find_transcript(ctx._claude_real / "projects", session_id)
+
+
 def _claude_recording_says(ctx: Context, email: str | None,
                             transcript_watcher: "claudetranscript.TranscriptWatcher | None" = None,
                             *, within_seconds: float = CLAUDE_READING_FRESH_S) -> str:
@@ -312,7 +328,12 @@ def _claude_recording_says(ctx: Context, email: str | None,
     if transcript_watcher is not None:
         try:
             events = transcript_watcher.poll()
-            if any(isinstance(e, claudetranscript.LimitHit) for e in events):
+            hit = any(isinstance(e, claudetranscript.LimitHit) for e in events)
+            # Hand back what this check doesn't act on (a lapsed subscription, a dead login):
+            # the tick loop must still see it.
+            transcript_watcher.requeue(
+                [e for e in events if not isinstance(e, claudetranscript.LimitHit)])
+            if hit:
                 return "confirmed"
         except Exception:
             pass
@@ -854,7 +875,7 @@ def _verify_claude_login(blob: str, get, ua: str | None) -> str:
     ``blob`` and ``get``/``ua`` are accepted for call-site compatibility but are not used here;
     all checks are local (``claude auth status --json`` is a subprocess, no network token call).
     """
-    # We cannot call _fetch_for("claude", …) because fetch_claude was removed in step 3.
+    # Local check only: Claude usage is never fetched over the network.
     # Instead: a usable blob (has a valid access or refresh token) is "ok".
     if not usage_mod.login_usable("claude", blob):
         return "dead"
@@ -3111,32 +3132,22 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                         _exec_thread_known()
                     else:
                         _ledger_attach()
-                # Claude: poll transcript watcher; try to attach path once a recording has one.
+                # Claude: follow THIS child's own transcript — the session it was pinned to.
+                # Another terminal on the same seat writes its own file; never attach to that.
                 if transcript_watcher is not None:
-                    if transcript_watcher._main is None and launch_email:
+                    if transcript_watcher._main is None and resume_thread:
                         try:
-                            seat_id = _seat_id_for(ctx, launch_email)
-                            if seat_id:
-                                reading = claudeusage.read(ctx, seat_id)
-                                if reading is not None:
-                                    tp = reading.get("transcript_path")
-                                    if isinstance(tp, str) and tp:
-                                        transcript_watcher.attach(
-                                            (ctx.claude_home(launch_email) / "projects"
-                                             ).parent.parent / tp
-                                            if not tp.startswith("/")
-                                            else __import__("pathlib").Path(tp)
-                                        )
+                            path = _claude_session_transcript(ctx, launch_email, resume_thread)
+                            if path is not None:
+                                transcript_watcher.attach(path)
                         except Exception:
                             pass
                     try:
                         for t_event in transcript_watcher.poll():
                             if isinstance(t_event, claudetranscript.LimitHit):
-                                reset = (t_event.reset_at and
-                                         __import__("datetime").datetime.fromtimestamp(
-                                             t_event.reset_at,
-                                             tz=__import__("datetime").timezone.utc
-                                         ).isoformat())
+                                reset = (iso(datetime.fromtimestamp(t_event.reset_at,
+                                                                     tz=timezone.utc))
+                                         if t_event.reset_at else None)
                                 if _tick_decide(reason="limit", hard=False,
                                                 reset_at=reset, source="usage",
                                                 detail=t_event.window):

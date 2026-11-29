@@ -187,6 +187,7 @@ class TranscriptWatcher:
         self._main: _FileReader | None = _FileReader(path) if path is not None else None
         self._subagents: dict[Path, _FileReader] = {}
         self._subagents_dir: Path | None = None
+        self._requeued: list[TranscriptEvent] = []
         if path is not None:
             self._subagents_dir = path.parent / path.stem / "subagents"
 
@@ -229,15 +230,21 @@ class TranscriptWatcher:
             return None
         return classify_row(obj)
 
+    def requeue(self, events: list[TranscriptEvent]) -> None:
+        """Give events back so the next ``poll()`` returns them first (a caller that only
+        inspected them for one kind must not swallow the others)."""
+        self._requeued = list(events) + self._requeued
+
     def poll(self) -> list[TranscriptEvent]:
-        """Return events from bytes appended since the previous poll.
+        """Return events from bytes appended since the previous poll (requeued ones first).
 
         Never raises; returns [] when no path is attached or no events are present.
         """
+        events: list[TranscriptEvent] = self._requeued
+        self._requeued = []
         try:
             if self._main is None:
-                return []
-            events: list[TranscriptEvent] = []
+                return events
             # Main session file.
             for raw in self._main.read_lines():
                 evt = self._process_line(raw)
@@ -252,7 +259,7 @@ class TranscriptWatcher:
                         events.append(evt)
             return events
         except Exception:
-            return []
+            return events
 
     def close(self) -> None:
         """No-op — each poll opens/closes files, so nothing outlives a poll."""
