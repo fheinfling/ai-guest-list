@@ -9,8 +9,9 @@ command with a JSON payload on stdin before each prompt render. We use this to:
    custom prompt still works, feeding it the same stdin bytes and printing its stdout.
 
 The recursion guard is essential: if our settings_arg command is somehow also the user's
-configured command, we must not loop forever. We detect our own command by checking for the
-"statusline" subcommand word in the first argument.
+configured command, we must not loop forever. Our own command is an ``acctsw`` executable
+followed by the ``statusline`` subcommand; other tools' ``... statusline`` commands (for example
+``npx ccusage statusline``) are the user's and are chained normally.
 
 Design note: ``run_statusline`` takes all I/O as explicit parameters so unit tests can exercise
 it without a real subprocess, real filesystem, or a real Context.
@@ -25,6 +26,9 @@ from pathlib import Path
 from typing import Callable
 
 _SUBCOMMAND = "statusline"      # the CLI subcommand word (used in the recursion guard)
+_EXE = "acctsw"
+# An unchanged reading is still rewritten this often, so ``recorded_at`` says how fresh it is.
+HEARTBEAT_S = 60
 
 
 # --- core logic (pure, testable) ----------------------------------------------------------------
@@ -58,8 +62,10 @@ def _extract_recording(data: dict) -> dict:
 def _record(seat_id: str, recording: dict, *, usage_dir: Path) -> None:
     """Write usage data to ``<usage_dir>/<seat_id>/<session_id>.json`` atomically, 0600.
 
-    Skips the write when the values haven't changed since last time (excluding ``recorded_at``).
+    Skips the write when the values haven't changed since last time (excluding ``recorded_at``)
+    and the file was written within ``HEARTBEAT_S`` — readers judge staleness by ``recorded_at``.
     """
+    import time
     session_id = recording.get("session_id")
     if not session_id:
         return  # no session id means we can't name the file — skip
@@ -73,9 +79,11 @@ def _record(seat_id: str, recording: dict, *, usage_dir: Path) -> None:
         pass
     comparable_new = {k: v for k, v in recording.items() if k != "recorded_at"}
     comparable_old = {k: v for k, v in existing.items() if k != "recorded_at"}
-    if comparable_new == comparable_old:
-        return  # unchanged — no I/O needed
-    import time
+    last = existing.get("recorded_at")
+    fresh = (isinstance(last, (int, float)) and not isinstance(last, bool)
+             and time.time() - last < HEARTBEAT_S)
+    if comparable_new == comparable_old and fresh:
+        return  # unchanged and recently confirmed — no I/O needed
     to_write = dict(recording)
     to_write["recorded_at"] = int(time.time())
     from .util import atomic_write_text
@@ -102,11 +110,13 @@ def _find_user_statusline(data: dict, *, claude_real: Path) -> dict | None:
       2. ``<workspace>/.claude/settings.json``
       3. ``<claude_real>/settings.json`` (the shared ``~/.claude/settings.json``)
 
-    ``workspace`` and ``cwd`` are taken from the status-line payload.
+    The project is ``workspace.project_dir`` (where Claude Code was launched), falling back to
+    ``workspace.current_dir`` and then ``cwd``.
     """
+    workspace = data.get("workspace")
+    workspace = workspace if isinstance(workspace, dict) else {}
     project_dir: Path | None = None
-    for field in ("workspace", "cwd"):
-        v = data.get(field)
+    for v in (workspace.get("project_dir"), workspace.get("current_dir"), data.get("cwd")):
         if isinstance(v, str) and v:
             candidate = Path(v)
             if candidate.is_dir():
@@ -123,15 +133,15 @@ def _find_user_statusline(data: dict, *, claude_real: Path) -> dict | None:
 def _is_own_command(command: str) -> bool:
     """True when ``command`` invokes our own statusline subcommand (recursion guard).
 
-    We check whether the word ``statusline`` appears as an argument in the command string.
-    This catches both ``acctsw statusline`` and ``/full/path/acctsw statusline``.
+    Matches ``acctsw statusline ...`` and ``/full/path/acctsw statusline ...`` only: the
+    executable's name must be ``acctsw`` and the next word the ``statusline`` subcommand.
     """
     import shlex
     try:
         parts = shlex.split(command)
     except ValueError:
         parts = command.split()
-    return _SUBCOMMAND in parts
+    return len(parts) >= 2 and Path(parts[0]).name == _EXE and parts[1] == _SUBCOMMAND
 
 
 def run_statusline(
@@ -212,9 +222,10 @@ def settings_arg(ctx, seat_id: str) -> str:
 
     Includes the user's existing ``padding`` preference if set, so their UI layout is preserved.
     """
+    import shlex
     from . import install
-    exe = str(install.BIN_DIR / "acctsw")
-    command = f"{exe} {_SUBCOMMAND} --seat {seat_id}"
+    exe = str(install.BIN_DIR / _EXE)
+    command = f"{shlex.quote(exe)} {_SUBCOMMAND} --seat {shlex.quote(seat_id)}"
     settings: dict = {"statusLine": {"type": "command", "command": command}}
     try:
         padding = _user_padding(ctx._claude_real)

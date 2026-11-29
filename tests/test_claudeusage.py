@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from acctsw.util import parse_iso
+
 from acctsw.claudeusage import read, to_usage, collect, gc, _epoch_to_iso
 from acctsw.usage import Usage, Window, LIMIT_PCT
 
@@ -270,3 +272,19 @@ def test_gc_ignores_non_json_files(tmp_path):
     removed = gc(ctx)
     assert removed == 0  # .txt files are not touched
     assert old_txt.exists()
+
+
+def test_to_usage_fetched_at_is_the_recording_time():
+    """A parked seat's last reading must show its real age, not the time it was read."""
+    recorded = int((datetime.now(timezone.utc) - timedelta(hours=2)).timestamp())
+    reading = {"recorded_at": recorded,
+               "rate_limits": {"five_hour": {"used_percentage": 30.0,
+                                             "resets_at": recorded + 4 * 3600}}}
+    u = to_usage(reading)
+    assert parse_iso(u.fetched_at) == datetime.fromtimestamp(recorded, tz=timezone.utc)
+
+
+def test_to_usage_without_recorded_at_falls_back_to_at():
+    at = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+    u = to_usage({"rate_limits": {}}, at)
+    assert parse_iso(u.fetched_at) == at

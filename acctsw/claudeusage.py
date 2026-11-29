@@ -85,6 +85,8 @@ def to_usage(reading: dict, at: datetime | None = None) -> "usage_mod.Usage":
 
     Drops windows whose ``resets_at`` is in the past relative to *at* (defaults to now).
     Returns ``Usage(ok=True)`` even with no windows — an empty reading is not an error.
+    ``fetched_at`` is when the status line recorded the reading, not when it was read here, so
+    a parked seat's last reading shows its real age.
     """
     from . import usage as usage_mod
     at = at or now()
@@ -108,7 +110,8 @@ def to_usage(reading: dict, at: datetime | None = None) -> "usage_mod.Usage":
                 used_pct = float(used)
             resets_iso = _epoch_to_iso(resets_epoch)
             windows[dst_key] = usage_mod.Window(used_pct=used_pct, resets_at=resets_iso)
-    return usage_mod.Usage(ok=True, windows=windows, fetched_at=iso(at))
+    recorded = _epoch_to_iso(reading.get("recorded_at"))
+    return usage_mod.Usage(ok=True, windows=windows, fetched_at=recorded or iso(at))
 
 
 # --- seat-level and cross-seat collection -----------------------------------------------------

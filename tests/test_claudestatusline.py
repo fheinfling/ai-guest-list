@@ -95,6 +95,14 @@ def test_is_own_command_requires_statusline_as_word():
     assert not _is_own_command("/usr/bin/statusline-helper")
 
 
+def test_is_own_command_ignores_other_tools_statusline_subcommand():
+    # Popular third-party status lines use a "statusline" subcommand too; they must be chained.
+    assert not _is_own_command("npx ccusage statusline")
+    assert not _is_own_command("bunx ccusage@latest statusline --visual-burn-rate")
+    assert not _is_own_command("statusline --seat x")
+    assert _is_own_command("'/Users/a b/.local/bin/acctsw' statusline --seat x")
+
+
 # --- _record ------------------------------------------------------------------------------------
 
 def test_record_creates_file(tmp_path):
@@ -131,6 +139,25 @@ def test_record_no_rewrite_when_unchanged(tmp_path):
     _record("seat-yy", recording, usage_dir=usage_dir)
     mtime2 = target.stat().st_mtime_ns
     assert mtime1 == mtime2
+
+
+def test_record_heartbeat_rewrites_unchanged_but_old_reading(tmp_path, monkeypatch):
+    """recorded_at must keep saying how fresh a reading is, even when the numbers don't move."""
+    import time
+    from acctsw import claudestatusline
+    usage_dir = tmp_path / "claude-usage"
+    recording = {"session_id": "s3", "rate_limits": {"five_hour": {"used_percentage": 40.0}}}
+    t0 = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: t0)
+    _record("seat-hb", recording, usage_dir=usage_dir)
+    target = usage_dir / "seat-hb" / "s3.json"
+    assert json.loads(target.read_text())["recorded_at"] == t0
+    monkeypatch.setattr(time, "time", lambda: t0 + claudestatusline.HEARTBEAT_S - 1)
+    _record("seat-hb", recording, usage_dir=usage_dir)
+    assert json.loads(target.read_text())["recorded_at"] == t0   # within the heartbeat: skipped
+    monkeypatch.setattr(time, "time", lambda: t0 + claudestatusline.HEARTBEAT_S + 1)
+    _record("seat-hb", recording, usage_dir=usage_dir)
+    assert json.loads(target.read_text())["recorded_at"] == t0 + claudestatusline.HEARTBEAT_S + 1
 
 
 def test_record_rewrites_when_changed(tmp_path):
@@ -170,10 +197,26 @@ def test_find_user_statusline_from_project_local(tmp_path):
     (claude_real / "settings.json").write_text(json.dumps({
         "statusLine": {"type": "command", "command": "echo global"}
     }))
-    data = {"workspace": str(project)}
+    # The shape Claude Code sends: workspace is an object, not a string.
+    data = {"cwd": str(tmp_path), "workspace": {"project_dir": str(project),
+                                                 "current_dir": str(tmp_path)}}
     result = _find_user_statusline(data, claude_real=claude_real)
     assert result is not None
     assert result["command"] == "echo custom"
+
+
+def test_find_user_statusline_falls_back_to_current_dir_then_cwd(tmp_path):
+    project = tmp_path / "proj"
+    (project / ".claude").mkdir(parents=True)
+    (project / ".claude" / "settings.json").write_text(json.dumps({
+        "statusLine": {"type": "command", "command": "echo project"}
+    }))
+    claude_real = tmp_path / "claude_real"
+    claude_real.mkdir()
+    by_current = {"workspace": {"current_dir": str(project)}}
+    assert _find_user_statusline(by_current, claude_real=claude_real)["command"] == "echo project"
+    by_cwd = {"cwd": str(project)}
+    assert _find_user_statusline(by_cwd, claude_real=claude_real)["command"] == "echo project"
 
 
 def test_find_user_statusline_falls_through_to_global(tmp_path):
