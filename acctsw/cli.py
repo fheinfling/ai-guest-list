@@ -296,7 +296,7 @@ def _cmd_usage(ctx: Context, ns) -> int:
     from . import usage as usage_mod
     requested = getattr(ns, "tool", None)
     before = ctx.load_state()
-    # compliance/5-no-token-storage: Claude no longer makes network calls; UA is unused for Claude.
+    # Claude no longer makes network calls; UA is unused for Claude.
     claude_ua = None
     with ctx.locked():  # refresh writes creds on the 401 path — must hold the cross-process lock
         state = ctx.load_state()

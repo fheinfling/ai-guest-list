@@ -23,7 +23,7 @@ from .util import iso, now
 
 @dataclass(frozen=True)
 class ClaudeLiveIdentity:
-    """Retained for call sites that pass live_identity through; always None after step 5."""
+    """Retained for call sites that pass live_identity through; always None."""
     blob: str | None
     email: str | None
     retry_after: float | None = None
@@ -42,7 +42,7 @@ def sync_back(ctx: Context, state: State, tool: str, *,
     if tool == "claude":
         # Claude seats use their own per-home credential items; there is no stock Keychain item
         # to sync back to. The per-home sync_back in claudehome.py handles Claude credential
-        # capture separately. Step 4: stock reconcile_claude is no longer called here.
+        # capture separately.
         return False
     active = state.active(tool)
     if not active:

@@ -122,7 +122,7 @@ def prepare_then_login(ctx: Context, tool: str, command: str | None = None, *,
         command = resolve_login_command(ctx, tool, seat=seat, name=name)
     with ctx.locked():
         state = ctx.load_state()
-        # Claude sync_back returns False immediately (step 4); no live_identity needed.
+        # Claude sync_back returns False immediately; no live_identity needed.
         sync_back(ctx, state, tool)
     if command:
         open_in_terminal(command)

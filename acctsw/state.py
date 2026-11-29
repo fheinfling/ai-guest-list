@@ -49,7 +49,7 @@ STATE_VERSION = 1
 # app's wrapper/session drift warnings cover those. 1.3.1: raw-JSON Claude items (#63),
 # per-account Claude homes (1.3.0) and isolated sign-in (1.3.1). 1.13.0: Claude credentials
 # never stored or copied — older engines that write Claude snapshots or stock-mirror bytes must
-# stop (compliance/5-no-token-storage).
+# stop.
 MIN_CREDENTIAL_WRITER = "1.13.0"
 
 # Escape hatch for a deliberate downgrade. Moving credentials with an engine the store says is too
@@ -118,7 +118,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 # User decision 2026-11-20: these behaviours are permanent, overriding older stored values.
 # Keep writing the keys so OLDER engines still running in terminals read the same values.
-# keep_warm was removed in compliance/5: Claude logins live in seat folders only; there is
+# keep_warm was removed: Claude logins live in seat folders only; there is
 # nothing for the engine to warm up independently.
 FORCED_SETTINGS = {
     "engine_restart": True,
@@ -160,7 +160,7 @@ class State:
         # Drop settings that only existed for the removed in-place proxy.
         settings.pop("in_place_switch", None)
         settings.pop("in_place_cross_tier", None)
-        # keep_warm removed in compliance/5: Claude logins live in seat folders only.
+        # keep_warm removed: Claude logins live in seat folders only.
         settings.pop("keep_warm", None)
         settings.update(FORCED_SETTINGS)
         data["settings"] = settings
@@ -168,7 +168,7 @@ class State:
         for t in TOOLS:
             data["tools"][t].pop("tier_approvals", None)
             data["tools"][t].pop("tier_requests", None)
-        # Drop Claude-only compliance/5 state fields from older store files.
+        # Drop Claude-only token-era state fields from older store files.
         data["tools"]["claude"].pop("captured_stock_digest", None)
         for _seat in data["tools"]["claude"]["accounts"].values():
             _seat.pop("warm", None)

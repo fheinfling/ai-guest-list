@@ -109,7 +109,7 @@ def _shared_seat(ctx, state, tool, blob, owner=None):
 def safe_logout(ctx: Context, tool: str) -> bool:
     """True if a shared stock login was removed locally. False permits official logout.
 
-    Claude has no stock Keychain item after step 4; always return False so the official
+    Claude has no stock Keychain item; always return False so the official
     ``claude auth logout`` runs without interference.
     """
     if tool == "claude":

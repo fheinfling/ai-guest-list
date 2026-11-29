@@ -21,12 +21,6 @@ def _add(ctx, email):
 
 # --- sign-in classifier -----------------------------------------------------------------------
 
-@pytest.mark.parametrize("value, expected", [
-    (0, None), (1, 1.0), (0.5, 0.5), (float("inf"), None), (-3, None), (True, None), ("5", None),
-    (None, None)])
-def test_epoch_ms_accepts_only_positive_finite_numbers(value, expected):
-    assert U._epoch_ms(value) == expected
-
 
 def test_login_usable_answers_a_real_false_for_every_unusable_shape():
     for tool, blob in (("claude", None), ("claude", "not json"), ("claude", "[]"),

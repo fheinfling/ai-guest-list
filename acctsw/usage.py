@@ -320,29 +320,10 @@ def _codex_access_token_expired(blob: str) -> bool:
 
 # --- sign-in classification -------------------------------------------------------------------
 
-def _epoch_ms(value: Any) -> float | None:
-    """A positive finite millisecond timestamp, else None (0/absent/garbage means 'not stated')."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return float(value) if 0 < value < float("inf") else None
-
-
-def _live_token(token: Any, expires_ms: Any, at) -> bool:
-    """A non-empty token that no stated expiry has passed. An unstated expiry is not proof of death,
-    matching ``_claude_access_token_expired``'s clock boundary."""
-    expiry = _epoch_ms(expires_ms)
-    return (isinstance(token, str) and bool(token)
-            and (expiry is None or expiry > at.timestamp() * 1000))
-
-
 def login_usable(tool: str, blob: str | None, at=None) -> bool:
-    """Whether a credential blob still carries a login its tool can work with, read locally.
-
-    Claude owns token renewal, so an expired access token beside a live refresh token is routine and
-    usable. Unusable: no blob, unparsable, or (Claude) neither a live access token nor a refresh token
-    whose ``refreshTokenExpiresAt`` (ms epoch) is still ahead — exactly what Claude leaves behind when
-    a refresh token runs out (tokens blanked, ``expiresAt`` 0). Codex: neither an access token nor a
-    refresh token (an API-key login counts as usable)."""
+    """Whether a Codex credential blob still carries a login, read locally: an access token, a
+    refresh token or an API key. Always False for Claude, whose login the app never reads — a
+    Claude seat's sign-in state comes from ``claude auth status`` (``seat["signin"]``)."""
     at = at or now()
     try:
         data = json.loads(blob)
@@ -355,7 +336,7 @@ def login_usable(tool: str, blob: str | None, at=None) -> bool:
         tokens = tokens if isinstance(tokens, dict) else {}
         return any(isinstance(v, str) and v for v in (
             tokens.get("access_token"), tokens.get("refresh_token"), data.get("OPENAI_API_KEY")))
-    # compliance/5-no-token-storage: Claude credential bytes never leave the seat home.
+    # Claude credential bytes never leave the seat home.
     # Login status comes from seat["auth"] (claudeauth.status), not from blob inspection.
     return False
 
@@ -363,7 +344,7 @@ def login_usable(tool: str, blob: str | None, at=None) -> bool:
 def signin_expires_at(tool: str, blob: str | None):
     """When this login stops renewing itself.
 
-    After compliance/5-no-token-storage, Claude expiry comes from ``seat["auth"]["login_expires_at"]``
+    Claude expiry comes from ``seat["auth"]["login_expires_at"]``
     (set by ``claudeauth.status``), not from credential bytes.  Codex's auth file states no refresh
     expiry.  This function always returns None; expiry propagation happens in refresh()/refresh_live().
     """
@@ -394,7 +375,7 @@ def classify_signin(tool: str, blobs, at=None) -> SignIn:
 
 def _signin_for(ctx, tool: str, email: str, blob: str | None,
                 at=None) -> tuple[SignIn, str | None, str | None]:
-    """Classify a seat from the blob a poll already read (Codex only after step 5).
+    """Classify a seat from the blob a poll already read (Codex only).
 
     Claude sign-in comes from seat["auth"] (claudeauth.status); refresh() and refresh_live()
     bypass this function for Claude. This guard handles any stray call sites gracefully.
@@ -447,7 +428,6 @@ def _window_from(obj: Any) -> Window:
     return Window(used_pct=pct, resets_at=_reset(obj, "resets_at", "reset_at", "resets", "reset"))
 
 
-# parse_claude removed in step 3 (compliance/3-local-readings).
 # Window parsing for Claude lives in acctsw/claudeusage.to_usage.
 
 
@@ -683,7 +663,7 @@ FALSE_ALARM_MAX_PCT = 90.0
 def _seat_blob(ctx, state, tool: str, email: str, *, strict: bool = False) -> str | None:
     """Freshest credentials that can be proved to belong to the requested seat (Codex only)."""
     if tool == "claude":
-        # Claude credentials live only in each seat's home; we never read them (compliance/5).
+        # Claude credentials live only in each seat's home; we never read them.
         return None
     snapshot = ctx.snapshot_get(tool, email, strict=strict)
     if state.active(tool) != email:
@@ -873,7 +853,7 @@ def _detached_blob(ctx, state, tool: str, email: str, *, active: bool,
                    strict: bool = False) -> str | None:
     """Read credentials for a detached fetch without assigning a live login to the wrong seat (Codex only)."""
     if tool == "claude":
-        # Claude credentials live only in each seat's home; we never read them (compliance/5).
+        # Claude credentials live only in each seat's home; we never read them.
         return None
     snapshot = ctx.snapshot_get(tool, email, strict=strict)
     if not active:
