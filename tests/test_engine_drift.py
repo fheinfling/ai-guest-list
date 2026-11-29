@@ -141,7 +141,7 @@ def test_sessions_that_cant_restart_themselves_keep_the_warning(flag):
     assert warnings[0]["text"].startswith("A Codex terminal runs engine 1.3.1. Restart it")
 
 
-@pytest.mark.parametrize("version,unsafe", [("1.12.0", False), ("1.5.0", True), ("1.3.1", True),
+@pytest.mark.parametrize("version,unsafe", [("1.13.0", False), ("1.12.0", True), ("1.5.0", True), ("1.3.1", True),
                                             ("1.3.0", True), (None, True)])
 def test_only_an_engine_below_the_floor_is_said_to_risk_signing_you_out(version, unsafe):
     warning = engine.drift_warnings(None, [{"tool": "claude", "pid": 1, "engine": version}])[0]
@@ -163,11 +163,11 @@ def test_safe_session_notice_names_the_terminal_in_local_time_and_home_folder(mo
     time.tzset()
     try:
         warning, = engine.drift_warnings(None, [{
-            "tool": "claude", "pid": 42, "email": "business@x.com", "engine": "1.12.0",
+            "tool": "claude", "pid": 42, "email": "business@x.com", "engine": "1.13.0",
             "started_at": "2026-11-08T18:23:00Z", "cwd": str(Path.home() / "Work/now"),
         }])
         assert warning == {"kind": "sessions", "severity": "soft", "text": (
-            "A Claude terminal on business@x.com (started 19:23 in ~/Work/now) runs engine 1.12.0. "
+            "A Claude terminal on business@x.com (started 19:23 in ~/Work/now) runs engine 1.13.0. "
             "Restart it when convenient to get the latest switching."), "notify_ids": []}
     finally:
         monkeypatch.undo()
@@ -175,7 +175,7 @@ def test_safe_session_notice_names_the_terminal_in_local_time_and_home_folder(mo
 
 
 def test_session_notice_caps_names_but_checks_the_safety_of_every_session():
-    sessions = [{"tool": "codex", "pid": i, "email": f"seat{i}@x.com", "engine": "1.12.0"}
+    sessions = [{"tool": "codex", "pid": i, "email": f"seat{i}@x.com", "engine": "1.13.0"}
                 for i in range(4)]
     sessions[-1]["engine"] = "1.3.0"
     warning, = engine.drift_warnings(None, sessions)
@@ -190,9 +190,9 @@ def test_session_notice_caps_names_but_checks_the_safety_of_every_session():
 
 
 def test_session_name_priority_preserves_order_within_each_safety_group():
-    sessions = [{"tool": "claude", "pid": 7, "engine": "1.12.0", "email": "safe@x.com"},
+    sessions = [{"tool": "claude", "pid": 7, "engine": "1.13.0", "email": "safe@x.com"},
                 {"tool": "codex", "pid": 9, "engine": None, "email": "first@x.com"},
-                {"tool": "claude", "pid": 8, "engine": "1.12.0", "email": "safe2@x.com"},
+                {"tool": "claude", "pid": 8, "engine": "1.13.0", "email": "safe2@x.com"},
                 {"tool": "codex", "pid": 3, "engine": "1.3.0", "email": "second@x.com"}]
     warning, = engine.drift_warnings(None, sessions)
     assert warning["text"].index("first@x.com") < warning["text"].index("second@x.com")
@@ -225,6 +225,6 @@ def test_two_sessions_are_both_named_with_no_more_suffix():
 
 @pytest.mark.parametrize("cwd", [123, "", None, ["/x"]])
 def test_a_missing_or_malformed_folder_is_left_out(cwd):
-    warning, = engine.drift_warnings(None, [{"tool": "codex", "pid": 1, "engine": "1.12.0", "cwd": cwd}])
-    assert warning["text"] == ("A Codex terminal runs engine 1.12.0. "
+    warning, = engine.drift_warnings(None, [{"tool": "codex", "pid": 1, "engine": "1.13.0", "cwd": cwd}])
+    assert warning["text"] == ("A Codex terminal runs engine 1.13.0. "
                                "Restart it when convenient to get the latest switching.")

@@ -47,10 +47,10 @@ STATE_VERSION = 1
 # then refuses to write its old format over the new one (the 1.1.x engine wrote Claude's item
 # base64 and signed every session out). Engines from before this guard ignore the stamp — the
 # app's wrapper/session drift warnings cover those. 1.3.1: raw-JSON Claude items (#63),
-# per-account Claude homes (1.3.0) and isolated sign-in (1.3.1). 1.12.0: Claude credentials
+# per-account Claude homes (1.3.0) and isolated sign-in (1.3.1). 1.13.0: Claude credentials
 # never stored or copied — older engines that write Claude snapshots or stock-mirror bytes must
 # stop (compliance/5-no-token-storage).
-MIN_CREDENTIAL_WRITER = "1.12.0"
+MIN_CREDENTIAL_WRITER = "1.13.0"
 
 # Escape hatch for a deliberate downgrade. Moving credentials with an engine the store says is too
 # old is exactly the corruption the guard exists to stop, so it is never implied.

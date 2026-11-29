@@ -1618,6 +1618,10 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
         # Credential flow (e.g. `claude auth login`): use exec_stock routing so the OAuth
         # localhost-callback + interactive prompts work exactly as they do for a plain invocation.
         return exec_stock(ctx, tool, args)
+    if tool == "claude":
+        from . import claudemigrate
+        if not claudemigrate.done(ctx):
+            claudemigrate.run(ctx)   # once: drops the token copies older versions kept
     state = ctx.load_state()
     if tool == "claude" and not _claude_is_session(args):
         if key is not None:
@@ -3681,6 +3685,12 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
         # Clear before credential reconciliation so observers never report a session whose child has
         # already exited merely because sync-back is waiting on the state lock or filesystem.
         clear_session(ctx.data_dir, tool)
+        if tool == "claude":
+            try:
+                from . import claudeseat
+                claudeseat.release(ctx, os.getpid())   # folders retired while we ran on them
+            except Exception:
+                pass
         if exec_claimed is not None:
             session_mod.release_thread(ctx.data_dir, tool)
         if key_request is not None:

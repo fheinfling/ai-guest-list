@@ -182,6 +182,9 @@ def install(ctx: Context, *, dry_run: bool = False, register: bool = True,
     pkg_root = pkg_root or Path(__file__).resolve().parent.parent
 
     plan.do("ensure store dirs (0700)", ctx.ensure_dirs)
+    from . import claudemigrate
+    plan.do("move Claude seats to their own sign-ins (no stored tokens)",
+            lambda: claudemigrate.run(ctx))
 
     # 1. factory image of the ORIGINAL live creds (keychain) + non-secret manifest (disk).
     manifest_path = ctx.backup_dir / "manifest.json"

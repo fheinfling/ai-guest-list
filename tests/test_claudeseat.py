@@ -353,3 +353,20 @@ def test_claude_home_cache_invalidated_after_state_change(ctx, monkeypatch):
     second = ctx.claude_home("a@test")
     assert second.name == new_id
     assert second != first
+
+
+def test_removing_a_seat_in_use_keeps_its_folder_until_the_session_exits(ctx, monkeypatch):
+    from acctsw import session
+    home = _signed_in(ctx, monkeypatch)
+    alive = {77}
+    monkeypatch.setattr(session, "active_sessions",
+                        lambda data_dir, tool, **kw: [{"email": "a@test", "pid": 77}]
+                        if tool == "claude" and alive else [])
+    monkeypatch.setattr(session, "_alive", lambda pid: pid in alive)
+    with ctx.locked():
+        assert accounts.remove(ctx, ctx.load_state(), "claude", "a@test")
+    assert (ctx.data_dir / "clh" / home).is_dir()
+    alive.clear()
+    state = ctx.load_state()
+    assert claudeseat.gc_retired(ctx, state) == 1
+    assert not (ctx.data_dir / "clh" / home).exists() and _item(ctx, home) is None

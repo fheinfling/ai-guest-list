@@ -202,7 +202,7 @@ def test_a_hopping_session_does_not_retoast_when_its_start_time_moves():
 
 
 def test_session_notifications_remember_unsafe_terminals_individually():
-    safe = {"tool": "claude", "pid": 7, "engine": "1.12.0"}
+    safe = {"tool": "claude", "pid": 7, "engine": "1.13.0"}
     unsafe = {"tool": "codex", "pid": 9, "engine": "1.3.0"}
     newcomer = {"tool": "claude", "pid": 10, "engine": None}
     remembered = set()

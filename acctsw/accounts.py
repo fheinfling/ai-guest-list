@@ -179,8 +179,17 @@ def reconcile_codex(ctx: Context, state: State) -> str | None:
 
 
 def remove(ctx: Context, state: State, tool: str, email: str) -> bool:
-    """Remove a seat: delete its keychain snapshot and its state entry. Returns True if it existed."""
-    ctx.snapshot_delete(tool, email)
+    """Remove a seat and its login. Returns True if it existed.
+
+    A Claude seat's folder (and the login Claude Code keeps for it) is retired: deleted now, or
+    once the terminals still running on it have exited — never from under a running session."""
+    if tool == "claude":
+        from . import claudeseat
+        seat = state.get_seat(tool, email)
+        if seat is not None:
+            claudeseat.retire(ctx, state, ctx.claude_home(email).name, email=email)
+    else:
+        ctx.snapshot_delete(tool, email)
     existed = state.remove_seat(tool, email)
     state.save()
     return existed
@@ -349,6 +358,10 @@ def take_signin_notices(state: State,
     at = at or now()
     notices: list[dict[str, str]] = []
     changed = False
+    pending = state.data["tools"]["claude"].pop("pending_notice", None)
+    if isinstance(pending, dict) and pending.get("title"):
+        notices.append({"title": str(pending["title"]), "text": str(pending.get("text", ""))})
+        changed = True
     for tool in ("codex", "claude"):
         for email, seat in state.accounts(tool).items():
             if not seat.get("signin"):

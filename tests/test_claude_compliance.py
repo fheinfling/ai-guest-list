@@ -233,3 +233,70 @@ def test_switch_does_not_read_claude_keychain(tmp_path):
         state = ctx.load_state()
         # Must not raise on the compliance keychain.
         switch(ctx, state, "claude", "b@test.com", save=True)
+
+
+# --- end to end: the whole Claude lifecycle never reads or writes a Claude login ---------------
+
+def test_sign_in_launch_limit_hop_usage_poll_and_uninstall_never_touch_a_claude_login(
+        ctx, monkeypatch, tmp_path):
+    """Claude Code alone reads and writes Claude logins. With a Keychain that fails on any read
+    or write of a Claude item, the app still signs seats in, launches, hops on a limit, runs its
+    usage poll and uninstalls (purge); deleting items is all it may do."""
+    import os
+    from datetime import timedelta
+    from acctsw import bridge, claudeauth, claudehome, claudeseat, install, launcher as L
+    from acctsw.util import iso, now
+    from tests.test_claudemigrate import ReadTrap
+
+    folders = {}
+
+    def login(ctx_, home, args=()):          # what `claude auth login` does: write its own item
+        ctx_.keychain.inner.set_raw(claudehome.service_name(str(home)),
+                                    ctx_.cred["claude"].account, "claude code's own login")
+        folders[home.name] = f"{chr(ord('a') + len(folders))}@test"
+        return 0
+
+    def status(ctx_, home):
+        email = folders.get(home.name) if home is not None else None
+        return claudeauth.AuthStatus(email=email, logged_in=email is not None,
+                                     subscription_type="team")
+
+    trap = ReadTrap(ctx.keychain)
+    monkeypatch.setattr(ctx, "keychain", trap)
+    monkeypatch.setattr(ctx.cred["claude"], "keychain", trap)
+    monkeypatch.setattr(claudeauth, "login", login)
+    monkeypatch.setattr(claudeauth, "status", status)
+    monkeypatch.setattr(claudehome, "merge_config", lambda *a, **kw: None)
+
+    assert claudeseat.signin(ctx) == 0 and claudeseat.signin(ctx) == 0
+    assert set(ctx.load_state().accounts("claude")) == {"a@test", "b@test"}
+
+    root = ctx._claude_real / "projects" / "p"
+    root.mkdir(parents=True)
+    reset = int((now() + timedelta(hours=2)).timestamp())
+    calls = []
+
+    def spawn(argv, output, on_tick=None, *, env=None):
+        calls.append(env["CLAUDE_CONFIG_DIR"])
+        if len(calls) == 1:
+            sid = argv[argv.index("--session-id") + 1]
+            (root / f"{sid}.jsonl").write_text(
+                json.dumps({"sessionId": sid, "cwd": os.getcwd()}) + "\n"
+                + json.dumps({"timestamp": iso(now()), "isApiErrorMessage": True,
+                              "error": "rate_limit",
+                              "quotaLimits": {"status": "rejected", "resetsAt": reset}}) + "\n")
+            assert on_tick()
+            return -15
+        return 0
+
+    assert L.run(ctx, "claude", [], spawn=spawn,
+                 get=lambda *a: pytest.fail("no network call")) == 0
+    assert len(calls) == 2 and calls[0] != calls[1]
+
+    assert bridge.handle(ctx, {"action": "usage"})["ok"]
+    before = len(trap.deleted)
+    install.uninstall(ctx, purge=True, bin_dir=tmp_path / "bin")
+    purged = {service for service, _ in trap.deleted[before:]}
+    seat_items = {claudehome.service_name(str(ctx.data_dir / "clh" / h)) for h in folders}
+    assert seat_items <= purged                                   # --purge removes seat logins
+    assert not any(service in seat_items for service, _ in trap.inner._store)

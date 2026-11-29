@@ -53,8 +53,10 @@
   version, resuming the conversation. Turn it off with **update claude & codex** in settings.
 - **Token usage history.** Tokens per model and seat by week or month, read only from the Claude
   Code and Codex logs on your Mac. One-click CSV export.
-- **Your tools stay stock.** `codex`, `claude` and the desktop apps are never modified, credentials
-  stay in the macOS Keychain, and uninstall restores your original logins.
+- **Your tools stay stock.** `codex`, `claude` and the desktop apps are never modified. Each Claude
+  seat is signed in with `claude auth login` in its own Claude Code folder, and only Claude Code
+  reads or renews that login: the app never reads, copies or forwards Claude credentials. Codex
+  seat logins stay in private files, API keys in the macOS Keychain.
 
 <p align="center">
   <img src="docs/assets/screenshot-settings.png" width="300" alt="The settings view in four sections: switching (auto-switch, supervise terminals, restart the Codex app, business and personal seats), tools (keep the Claude Code and Codex CLIs up to date), paid keys set apart on gold, and appearance with the theme picker and the menu-bar icon legend." />
@@ -71,6 +73,9 @@ Every behaviour in detail (switching rules, usage readings, key seats, credentia
 ai guest list is for people who already pay for more than one subscription: a work Team seat and a
 personal Max plan, say, or two Codex seats. It is unofficial and not affiliated with OpenAI or
 Anthropic. It doesn't raise any seat's limits; it moves your session to another seat you pay for.
+For Claude it never touches your login tokens and never sits between Claude Code and Anthropic:
+Claude Code signs in, talks to the API and reports its own usage; the app only decides which
+seat's folder the next session starts in.
 
 Provider terms still apply to you, not to the app. Anthropic's
 [Consumer Terms](https://www.anthropic.com/legal/consumer-terms) forbid sharing account credentials

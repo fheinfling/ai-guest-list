@@ -102,26 +102,13 @@ def signin(ctx: Context, seat: str | None = None, name: str | None = None, args=
             # Write shared config into the new home before saving to state.
             claudehome.merge_config(ctx, email, capture=True, home=home)
 
-            # Build auth dict from status output.
-            auth_dict = {
-                "email": auth.email,
-                "org_id": auth.org_id,
-                "subscription_type": auth.subscription_type,
-                "plan_tier": auth.plan_tier,
-                "logged_in": auth.logged_in,
-                "login_expires_at": auth.login_expires_at,
-                "checked_at": iso(now()),
-            }
             plan = _plan_from_subscription(auth.subscription_type)
-
             seat_obj = state.upsert_seat("claude", email, name=name, plan=plan)
             # Re-signing an existing seat: its old folder is retired below (never renamed — the
             # Keychain item name derives from the folder path).
             old_home = seat_obj.get("home")
             seat_obj["home"] = home.name
-            seat_obj["auth"] = auth_dict
-            if plan:
-                seat_obj["plan"] = plan
+            store_auth(seat_obj, auth)
 
             # Save state before switch so ctx.claude_home() finds the new home id on disk.
             # (ctx.claude_home reads state via State.load; the in-memory update above is not
@@ -158,17 +145,12 @@ def _plan_from_subscription(subscription_type: str | None) -> str | None:
     return _PLAN_LABELS.get(subscription_type.lower(), subscription_type.title()) or None
 
 
-def refresh_auth_status(ctx: Context, email: str) -> None:
-    """Refresh seat["auth"] from ``claude auth status`` for the given seat.
-
-    Runs the subprocess OUTSIDE the store lock, then acquires the lock for the write.
-    Safe to call from background threads. No-op if the seat does not exist.
-    """
-    home = ctx.claude_home(email)
-    auth = claudeauth.status(ctx, home)
-    if auth is None:
-        return
-    auth_dict = {
+def store_auth(seat: dict, auth: "claudeauth.AuthStatus") -> None:
+    """Record a ``claude auth status`` answer on a seat: identity, plan, and the sign-in verdict
+    the UI reads (``seat["signin"]``). A folder signed in to a different account than the seat's
+    counts as signed out for this seat."""
+    same = bool(auth.email) and auth.email.lower() == str(seat.get("email", "")).lower()
+    seat["auth"] = {
         "email": auth.email,
         "org_id": auth.org_id,
         "subscription_type": auth.subscription_type,
@@ -177,15 +159,30 @@ def refresh_auth_status(ctx: Context, email: str) -> None:
         "login_expires_at": auth.login_expires_at,
         "checked_at": iso(now()),
     }
-    plan = _plan_from_subscription(auth.subscription_type)
+    signed_in = auth.logged_in and same
+    seat["signin"] = {"signed_out": not signed_in,
+                      "expires_at": auth.login_expires_at if signed_in else None}
+    plan = _plan_from_subscription(auth.subscription_type) if signed_in else None
+    if plan:
+        seat["plan"] = plan
+
+
+def refresh_auth_status(ctx: Context, email: str) -> None:
+    """Refresh a seat's sign-in state and plan from ``claude auth status`` in its folder.
+
+    Runs the subprocess OUTSIDE the store lock, then acquires the lock for the write.
+    Safe to call from background threads. No-op if the seat does not exist or the check failed.
+    """
+    home = ctx.claude_home(email)
+    auth = claudeauth.status(ctx, home)
+    if auth is None:
+        return
     with ctx.locked():
         state = ctx.load_state()
         seat = state.get_seat("claude", email)
         if seat is None:
             return
-        seat["auth"] = auth_dict
-        if plan:
-            seat["plan"] = plan
+        store_auth(seat, auth)
         state.save()
 
 
@@ -263,3 +260,20 @@ def gc_retired(ctx: Context, state: "State") -> int:
     else:
         state.data["tools"]["claude"].pop("retired_homes", None)
     return removed
+
+
+def release(ctx: Context, pid: int) -> int:
+    """An exiting supervisor gives up its claim on retired folders, then they are removed if no
+    other session still holds them. Returns how many folders were removed."""
+    with ctx.locked():
+        state = ctx.load_state()
+        retired = state.data["tools"]["claude"].get("retired_homes") or []
+        if not any(pid in (entry.get("pids") or []) for entry in retired
+                   if isinstance(entry, dict)):
+            return 0
+        for entry in retired:
+            if isinstance(entry, dict):
+                entry["pids"] = [p for p in entry.get("pids") or [] if p != pid]
+        removed = gc_retired(ctx, state)
+        state.save()
+        return removed

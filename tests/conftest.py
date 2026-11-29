@@ -112,6 +112,15 @@ def _no_background_auth_refresh(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _claude_store_already_migrated(request, monkeypatch):
+    """Test stores start migrated; the migration has its own tests (test_claudemigrate)."""
+    if request.module.__name__.endswith("test_claudemigrate"):
+        return
+    from acctsw import claudemigrate
+    monkeypatch.setattr(claudemigrate, "done", lambda ctx: True)
+
+
+@pytest.fixture(autouse=True)
 def _never_run_the_real_claude_auth(request, monkeypatch):
     """`claude auth status/login` must never reach the installed Claude binary from a test: a test
     that needs an answer fakes claudeauth.status/login (or subprocess.run) itself. The claudeauth

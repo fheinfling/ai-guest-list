@@ -38,6 +38,9 @@ def _clean_env(home: Path | None) -> dict:
         env.pop(key, None)
     if home is not None:
         env["CLAUDE_CONFIG_DIR"] = str(home)
+    else:
+        # The stock login (~/.claude), even when called from a terminal running on a seat.
+        env.pop("CLAUDE_CONFIG_DIR", None)
     return env
 
 

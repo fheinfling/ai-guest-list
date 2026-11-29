@@ -1,98 +1,140 @@
-"""One-time migration to compliance/5-no-token-storage.
+"""One-time migration to Claude seats that the app never reads, stores or copies tokens for.
 
-``run(ctx)`` is idempotent.  It is called at app start, ``acctsw install``, and ``cl`` launch.
-When complete it stamps ``tools.claude.compliance=1`` in state so the work is never repeated.
+``run(ctx)`` is idempotent and cheap once done (``tools.claude.compliance == 1``). It is called at
+app start, by ``acctsw install`` and when ``cl`` launches. Every step is check-then-act or
+delete-only; nothing here ever reads a Claude Keychain item:
 
-Migration steps
----------------
-1. Backfill ``seat["home"]`` for any legacy seat that lacks a random id.
-2. Run ``claude auth status`` for each seat and store the result in ``seat["auth"]``.
-3. Delete the old ``acct-switcher / claude:<email>`` Keychain snapshot items (token bytes).
-4. Handle the stock ``Claude Code-credentials`` item:
-   - If its login duplicates a seat's home login → delete it and notify once.
-   - Otherwise leave it alone (may belong to a seat being signed in right now).
-5. Remove old state fields: ``captured_stock_digest``, ``warm``.
-6. Stamp ``tools.claude.compliance = 1``.
+1. Each seat keeps the folder it already has. A legacy seat (no ``seat["home"]``) gets its
+   existing hashed folder recorded as its home — never renamed: Claude Code names a folder's
+   Keychain login after the folder's path, so a rename would sign the seat out.
+2. ``claude auth status`` in every seat folder (outside the store lock) decides whether the seat is
+   signed in. A folder that is signed out, or signed in to another account, marks the seat
+   "sign in again"; the folder and the seat are kept.
+3. The app's own token copies are deleted unread: ``acct-switcher`` / ``claude:<email>`` for every
+   seat and the ``__factory__:claude`` install backup. The backup manifest records Claude as not
+   stored.
+4. The stock ``Claude Code-credentials`` login (plain ``claude`` outside the app) used to be kept
+   in sync with one seat's login. If ``claude auth status`` on the stock config names a seat whose
+   own folder is signed in, the stock item is that duplicate: it is deleted (locally, no revoke)
+   and a one-time notice says to run ``claude auth login`` once. A stock login for any other
+   account, or for a seat whose folder is signed out, is the user's own and is left alone.
+5. Leftover state and folder markers from the token-copying versions are removed, then the
+   migration is stamped done.
 """
 from __future__ import annotations
 
+import json
 import logging
-from pathlib import Path
 
+from . import claudeauth, claudehome, claudeseat
 from .context import Context
+from .util import atomic_write_text, read_text
 
 _LOG = logging.getLogger(__name__)
 
+DONE = 1
+STOCK_NOTICE = {
+    "title": "plain claude needs one sign-in 🔑",
+    "text": "ai guest list no longer copies a seat's login into Claude Code's own. Outside the "
+            "app's terminals, run `claude auth login` once.",
+}
+_MARKERS = (".acctsw-seeded", ".acctsw-unverified", ".acctsw-quarantined")
 
-def run(ctx: Context) -> bool:
-    """Run the migration, idempotently.  Returns True if any work was done."""
+
+def done(ctx: Context) -> bool:
+    try:
+        return ctx.load_state().data["tools"]["claude"].get("compliance") == DONE
+    except Exception:
+        return False
+
+
+def _seat_folder(ctx: Context, email: str, seat: dict):
+    """The folder this seat already uses: its recorded home, else the legacy hashed folder."""
+    clh = ctx.data_dir / "clh"
+    if seat.get("home"):
+        return clh / seat["home"]
+    legacy = claudehome.home_dir(email, clh)
+    return legacy if legacy.is_dir() else None
+
+
+def _stock_config(ctx: Context):
+    """The stock config as Claude Code names its login item: an explicitly set CLAUDE_CONFIG_DIR
+    is hashed into the item's name, the default ~/.claude is not (status(ctx, None))."""
+    from pathlib import Path
+    value = ctx.claude_config_value if ctx.claude_config_explicit else None
+    return Path(value) if value else None
+
+
+def run(ctx: Context, *, status=None) -> bool:
+    """Migrate once. Returns True if this call did the migration."""
+    if done(ctx):
+        return False
+    status = status or claudeauth.status
+
+    # Subprocesses first, outside the store lock.
+    seats = ctx.load_state().accounts("claude")
+    folders = {email: _seat_folder(ctx, email, seat) for email, seat in seats.items()}
+    answers = {email: (status(ctx, folder) if folder is not None else None)
+               for email, folder in folders.items()}
+    stock_logged_out = ctx.load_state().data["tools"]["claude"].get("stock_logged_out")
+    stock = None if stock_logged_out else status(ctx, _stock_config(ctx))
+
     with ctx.locked():
         state = ctx.load_state()
-        claude_state = state.data["tools"]["claude"]
-        if claude_state.get("compliance") == 1:
+        claude = state.data["tools"]["claude"]
+        if claude.get("compliance") == DONE:
             return False
-
-        changed = False
-
-        # 1. Backfill seat["home"] for legacy seats without a random id.
-        from . import claudehome
-        clh_root = ctx.data_dir / "clh"
-        for email, seat in list(state.accounts("claude").items()):
-            if not seat.get("home"):
-                home_id = claudehome.new_home_id()
-                seat["home"] = home_id
-                # Migrate any existing hash-based home directory into the new id.
-                old_home = claudehome.home_dir(email, clh_root)
-                new_home = claudehome.home_path(home_id, clh_root)
-                if old_home.exists() and not new_home.exists():
-                    try:
-                        old_home.rename(new_home)
-                    except OSError:
-                        pass  # best-effort; next launch re-creates from scratch
-                changed = True
-
-        # 2. Run auth status for each seat (outside the flock is better, but we do it here
-        #    on first run only — subsequent status checks run in the background via bridge).
-        # We skip this inside the lock to avoid blocking on subprocesses; claudeseat's
-        # refresh_auth_status handles the actual status check separately.
-
-        # 3 & 4. Delete old acct-switcher claude:* snapshot items.
-        # Also delete the stock item if it duplicates a seat's home login.
-        from .claudehome import service_name as _service_name
-        snapshot_svc = ctx.keychain_service
-        notified_stock_delete = claude_state.get("_migrated_stock_notified", False)
-
-        for email in list(state.accounts("claude")):
-            # Delete old-style acct-switcher snapshot: service=keychain_service, account=claude:<email>
-            account_key = f"claude:{email}"
-            try:
-                ctx.keychain.delete(snapshot_svc, account_key)
-            except Exception:
-                pass  # may already be absent
-
-        # Try to delete the stock item if it matches a seat's home item (same bytes).
-        # We only delete the stock item — never read it to compare (compliance).
-        # Strategy: if any seat has a home-based item AND the stock item exists,
-        # delete the stock item and notify once.
-        stock_svc = _service_name()
-        stock_account = ctx.cred["claude"].account
-        accounts = list(state.accounts("claude"))
-        if accounts and not notified_stock_delete:
-            # Delete the stock item (login bytes live in the seat home).
-            try:
-                ctx.keychain.delete(stock_svc, stock_account)
-                claude_state["_migrated_stock_notified"] = True
-                _LOG.info("claudemigrate: deleted stock Claude Code-credentials item; "
-                          "logins live in seat homes")
-            except Exception:
-                pass  # absent or locked; harmless
-
-        # 5. Remove old state fields.
-        claude_state.pop("captured_stock_digest", None)
-        for seat in state.accounts("claude").values():
+        signed_in = set()
+        for email, seat in state.accounts("claude").items():
+            folder = folders.get(email)
+            if folder is not None and not seat.get("home"):
+                seat["home"] = folder.name            # record, never rename
+            answer = answers.get(email)
+            if answer is not None:
+                claudeseat.store_auth(seat, answer)
+            else:
+                seat["signin"] = {"signed_out": True, "expires_at": None}
+            if not (seat.get("signin") or {}).get("signed_out"):
+                signed_in.add(email.lower())
             seat.pop("warm", None)
+            seat.pop("captured_digest", None)
+            # 3. The app's own token copy of this seat: delete unread.
+            ctx.keychain.delete(ctx.keychain_service, ctx.snapshot_key("claude", email))
+            if folder is not None:
+                for marker in _MARKERS:
+                    try:
+                        (folder / marker).unlink()
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        _LOG.warning("claudemigrate: marker not removed (%s)", type(exc).__name__)
+        ctx.keychain.delete(ctx.keychain_service, "__factory__:claude")
+        _manifest_not_stored(ctx)
 
-        # 6. Stamp completion.
-        claude_state["compliance"] = 1
+        # 4. The stock login, only when it is a duplicate of a signed-in seat.
+        if (stock is not None and stock.logged_in and stock.email
+                and stock.email.lower() in signed_in):
+            stock_item = ctx.cred["claude"]
+            ctx.keychain.delete(stock_item.service, stock_item.account)
+            claude["pending_notice"] = dict(STOCK_NOTICE)
+
+        # 5. Leftovers of the token-copying versions.
+        for key in ("captured_stock_digest", "stock_logged_out", "retired_snapshots"):
+            claude.pop(key, None)
+        state.settings().pop("keep_warm", None)
+        claude["compliance"] = DONE
         state.save()
-        return True
+    return True
+
+
+def _manifest_not_stored(ctx: Context) -> None:
+    path = ctx.backup_dir / "manifest.json"
+    try:
+        manifest = json.loads(read_text(path))
+    except (OSError, ValueError):
+        return
+    entries = manifest.setdefault("entries", {})
+    if entries.get("claude") == {"present": False, "reason": "not stored"}:
+        return
+    entries["claude"] = {"present": False, "reason": "not stored"}
+    atomic_write_text(path, json.dumps(manifest, indent=2), mode=0o600)
