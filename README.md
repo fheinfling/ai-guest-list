@@ -43,6 +43,9 @@
   first, every time, unless you turn that off.
 - **Paid fallback on your terms.** Add an OpenAI, Anthropic, OpenRouter or Langdock key as a seat.
   It's off by default, asks before each use and one switch stops it. It does not cap your spend.
+- **Claude Code and Codex stay up to date.** Every six hours the app updates each CLI through the
+  installer it came from (Homebrew or a global npm install), and idle sessions restart onto the new
+  version, resuming the conversation. Turn it off with **update claude & codex** in settings.
 - **Token usage history.** Tokens per model and seat by week or month, read only from the Claude
   Code and Codex logs on your Mac. One-click CSV export.
 - **Your tools stay stock.** `codex`, `claude` and the desktop apps are never modified, credentials
