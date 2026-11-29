@@ -16,6 +16,8 @@ CORE_COMMANDS = (
     "install", "uninstall", "path", "add", "signin", "remove", "rename",
     "list", "status", "daemons", "usage", "switch", "run", "keys",
 )
+# Hidden subcommands registered in HANDLERS and the parser but not shown in --help.
+HIDDEN_COMMANDS = frozenset({"statusline"})
 
 
 def test_version_constant():
@@ -29,7 +31,7 @@ def test_parser_has_core_commands():
     sub = next(a for a in parser._actions if a.dest == "command")
     for cmd in CORE_COMMANDS:
         assert cmd in sub.choices, f"missing subcommand: {cmd}"
-    assert set(sub.choices) == set(HANDLERS) == set(CORE_COMMANDS)
+    assert set(sub.choices) == set(HANDLERS) == set(CORE_COMMANDS) | HIDDEN_COMMANDS
     for cmd, subparser in sub.choices.items():
         buf = io.StringIO()
         with pytest.raises(SystemExit) as exc, contextlib.redirect_stdout(buf):
@@ -43,7 +45,8 @@ def test_smoke_bundle_core_commands_match_cli_handlers():
     spec = importlib.util.spec_from_file_location("smoke_bundle", root / "scripts" / "smoke-bundle.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod.CORE_COMMANDS == set(HANDLERS)
+    assert mod.CORE_COMMANDS <= set(HANDLERS)
+    assert set(HANDLERS) - mod.CORE_COMMANDS == HIDDEN_COMMANDS
 
 
 def test_module_runs_as_main():

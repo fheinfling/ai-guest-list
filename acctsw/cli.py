@@ -111,6 +111,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("tool", choices=TOOLS)
     run.add_argument("args", nargs=argparse.REMAINDER, help="args passed to the agent")
 
+    # Hidden subcommand: Claude Code's status-line hook.  Not shown in --help.
+    statusline = sub.add_parser("statusline", help=argparse.SUPPRESS)
+    statusline.add_argument("--seat", required=True, help=argparse.SUPPRESS)
+
     return parser
 
 
@@ -469,6 +473,35 @@ def _cmd_path(ctx: Context, ns) -> int:
     return EXIT_OK
 
 
+def _cmd_statusline(ctx: Context, ns) -> int:
+    """Hidden handler for ``acctsw statusline --seat <id>``.
+
+    Claude Code calls this as a status-line command on every prompt render.  It must:
+    - never crash or print a traceback (a broken status line is worse than a missing one),
+    - read stdin once,
+    - record usage data to disk,
+    - chain to the user's own statusLine command if configured.
+    """
+    from . import claudestatusline, paths as P
+    try:
+        raw = sys.stdin.buffer.read()
+    except Exception:
+        raw = b""
+    try:
+        output = claudestatusline.run_statusline(
+            ns.seat,
+            raw,
+            usage_dir=ctx.data_dir / "claude-usage",
+            claude_real=ctx._claude_real,
+        )
+        if output:
+            sys.stdout.buffer.write(output)
+            sys.stdout.buffer.flush()
+    except Exception:
+        pass  # status-line must never crash
+    return EXIT_OK
+
+
 def _not_impl(ctx: Context, ns) -> int:
     print(f"acctsw: '{ns.command}' arrives in a later milestone.", file=sys.stderr)
     return EXIT_NOIMPL
@@ -476,6 +509,7 @@ def _not_impl(ctx: Context, ns) -> int:
 
 HANDLERS = {
     "keys": _cmd_keys,
+    "statusline": _cmd_statusline,
     "add": _cmd_add,
     "signin": _cmd_signin,
     "remove": _cmd_remove,
