@@ -56,8 +56,12 @@ SHOT_CSS = """
 """
 
 
-def sample_payload() -> dict:
-    """Sample seats, run through the real engine so the payload is exactly what the app renders."""
+def sample_payload(work_used: float | None = None) -> dict:
+    """Sample seats, run through the real engine so the payload is exactly what the app renders.
+
+    By default the Codex "Work" seat has run out and work has moved to "Personal" (the README
+    shot). ``work_used`` instead keeps Work on the floor with that share of its 5-hour window used,
+    for the moments before the hop in the demo GIF (scripts/demo_gif.py)."""
     from acctsw import bridge
     from acctsw.context import Context
     from acctsw.util import iso, now
@@ -83,9 +87,13 @@ def sample_payload() -> dict:
 
         s = ctx.load_state()
         # Reserved example domains keep every address unmistakably fictional.
-        s.data["tools"]["codex"] = {"active": "personal@studio.example", "accounts": {
-            "work@studio.example": seat("work@studio.example", "Work", "Business", usage(100, 101, 74),
-                                    iso(t + dt.timedelta(minutes=101))),
+        moved = work_used is None
+        work = (seat("work@studio.example", "Work", "Business", usage(100, 101, 74),
+                     iso(t + dt.timedelta(minutes=101))) if moved else
+                seat("work@studio.example", "Work", "Business", usage(work_used, 101, 74)))
+        s.data["tools"]["codex"] = {
+            "active": "personal@studio.example" if moved else "work@studio.example", "accounts": {
+            "work@studio.example": work,
             "personal@studio.example": seat("personal@studio.example", "Personal", "Business",
                                         usage(38, 180, 21)),
         }}
@@ -100,7 +108,8 @@ def sample_payload() -> dict:
             "harness": "codex", "model": "gpt-5.4", "fingerprint": "demo",
             "responses_verified": True, "created_at": iso(t),
         }}
-        s.data["moved_note"] = "auto-moved Codex · Work → Personal — Work's resting"
+        if moved:
+            s.data["moved_note"] = "auto-moved Codex · Work → Personal — Work's resting"
         s.settings().update({"theme": "light", "auto_switch": True,
                              "notify": True, "restart_app": False,
                              "engine_restart": True, "key_fallback": False,
@@ -237,7 +246,7 @@ _VIEWS = {
 }
 
 
-def shoot(name: str, view: str, payload: dict) -> Path:
+def shoot(name: str, view: str, payload: dict, out_dir: Path = OUT) -> Path:
     """Render one view and screenshot it, via a temporary page inside app/web (relative asset paths
     and the page's own CSP mean it has to be served from there)."""
     page = WEB / "_shot.html"
@@ -277,7 +286,7 @@ def shoot(name: str, view: str, payload: dict) -> Path:
         subprocess.run(common + [f"--screenshot={tmp / 'out.png'}",
                                  f"--window-size=848,{height}", url],
                        check=True, capture_output=True, timeout=90, cwd=tmp)
-        dest = OUT / name
+        dest = out_dir / name
         shutil.copy(tmp / "out.png", dest)
         return dest
     finally:
