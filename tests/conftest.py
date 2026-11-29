@@ -104,14 +104,10 @@ def ctx(tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def _no_background_keep_warm(request, monkeypatch):
-    """Only dedicated poll tests start maintenance workers, always with a fake warmer.
-
-    In particular an ordinary usage test must never launch the installed Claude binary.
-    """
+def _no_background_auth_refresh(request, monkeypatch):
+    """Only dedicated poll tests start background auth refresh workers."""
     if not request.node.get_closest_marker("keep_warm_poll"):
         from acctsw import bridge
-        monkeypatch.setattr(bridge, "_start_keep_warm", lambda _ctx: None)
         monkeypatch.setattr(bridge, "_start_auth_refresh", lambda _ctx: None)
 
 

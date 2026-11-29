@@ -1,5 +1,4 @@
 """Partial-failure & corruption-safety tests for the switch primitive (reviewer gap #1-3)."""
-import contextlib
 import json
 
 import pytest
@@ -7,8 +6,7 @@ import pytest
 from acctsw import accounts as acct
 from acctsw import bridge
 from acctsw.errors import CredentialIdentityMismatch, MissingSnapshot, UnsafeCodexMirror
-from acctsw.identity import ClaudeLiveIdentity
-from acctsw.switch import switch, sync_back
+from acctsw.switch import switch, sync_back, ClaudeLiveIdentity
 from tests.conftest import make_codex_blob, make_claude_blob
 
 
@@ -127,64 +125,7 @@ def test_manual_switch_preserves_supervised_codex_token_rotation(ctx, monkeypatc
     assert ctx.cred["codex"].email_of(ctx.cred["codex"].get_live()) == "spare@x.com"
 
 
-def test_sync_back_claude_unknown_identity_never_clobbers_old_seat(ctx, monkeypatch):
-    """Claude email_of is permanently None; an unknown profile identity must stop account B's
-    Keychain bytes from being saved under active seat A."""
-    ctx.cred["claude"].set_live(make_claude_blob("max"))
+def test_sync_back_claude_always_returns_false(ctx):
+    """After compliance/5-no-token-storage, sync_back for Claude is always a no-op."""
     state = ctx.load_state()
-    acct.add(ctx, state, "claude", email="a@x.com")
-    before = ctx.snapshot_get("claude", "a@x.com")
-    ctx.cred["claude"].set_live(make_claude_blob("pro"))
-    monkeypatch.setattr(acct.identity, "claude_profile_email", lambda *_args, **_kwargs: "stranger@x.com")
-
     assert sync_back(ctx, state, "claude") is False
-    assert ctx.snapshot_get("claude", "a@x.com") == before
-
-
-def test_sync_back_claude_stale_blob_identity_is_noop(ctx):
-    """An identity answer for blob A must not authorize blob B after a login races the lock."""
-    blob_a = make_claude_blob("max")
-    blob_b = make_claude_blob("pro")
-    ctx.cred["claude"].set_live(blob_a)
-    state = ctx.load_state()
-    acct.add(ctx, state, "claude", email="a@x.com")
-    before = ctx.snapshot_get("claude", "a@x.com")
-    stale = ClaudeLiveIdentity(blob=blob_a, email="a@x.com")
-
-    ctx.cred["claude"].set_live(blob_b)
-
-    assert sync_back(ctx, state, "claude", live_identity=stale) is False
-    assert ctx.snapshot_get("claude", "a@x.com") == before
-
-
-def test_bridge_claude_switch_resolves_identity_before_state_lock(ctx, monkeypatch):
-    """The Claude profile request may take 10 seconds. A UI switch must resolve it before
-    taking the cross-process state flock while still tying that identity to the exact live blob."""
-    ctx.cred["claude"].set_live(make_claude_blob("max"))
-    acct.add(ctx, ctx.load_state(), "claude", email="a@x.com")
-    ctx.cred["claude"].set_live(make_claude_blob("pro"))
-    acct.add(ctx, ctx.load_state(), "claude", email="b@x.com")  # active/live b
-
-    held = {"value": False}
-    real_locked = ctx.locked
-
-    @contextlib.contextmanager
-    def tracked_locked():
-        with real_locked():
-            held["value"] = True
-            try:
-                yield
-            finally:
-                held["value"] = False
-
-    def profile_email(_blob, _claude_bin, **_kwargs):
-        assert held["value"] is False, "Claude profile request ran under the state flock"
-        return "b@x.com" if '"pro"' in _blob else "a@x.com"
-
-    monkeypatch.setattr(ctx, "locked", tracked_locked)
-    monkeypatch.setattr(acct.identity, "claude_profile_email", profile_email)
-
-    result = bridge.handle(ctx, {"action": "switch", "tool": "claude", "email": "a@x.com"})
-
-    assert result["ok"] is True
-    assert ctx.load_state().active("claude") == "a@x.com"

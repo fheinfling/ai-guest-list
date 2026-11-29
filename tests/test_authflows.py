@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from acctsw import accounts, cli, identity, launcher
+from acctsw import accounts, cli, launcher
 from acctsw.claudehome import service_name
 from acctsw.credlocations import CodexCredLocation
 from tests.conftest import make_codex_blob, make_claude_blob
@@ -23,6 +23,18 @@ def blob(tool, email):
 
 
 def seed(ctx, tool, email):
+    if tool == "claude":
+        from acctsw.claudehome import new_home_id
+        state = ctx.load_state()
+        seat = state.upsert_seat("claude", email)
+        if not seat.get("home"):
+            seat["home"] = new_home_id()
+        seat.setdefault("auth", {"logged_in": True, "email": email, "checked_at": "2026-01-01T00:00:00Z"})
+        state.set_active("claude", email)
+        state.save()
+        value = blob("claude", email)
+        ctx.set_live("claude", value)
+        return value
     value = blob(tool, email)
     accounts.add(ctx, ctx.load_state(), tool, email=email, blob=value)
     ctx.set_live(tool, value)
@@ -33,9 +45,6 @@ def seed(ctx, tool, email):
 def fakes(ctx, monkeypatch):
     calls = SimpleNamespace(logins=[], revokes=[], homes=[], services=[], fail=None, owner=A, login_blob=None)
     ctx.codex_bin, ctx.claude_bin = "/fake/bin/codex", "/fake/bin/claude"
-    monkeypatch.setattr(identity, "claude_profile_email",
-                        lambda value, *a, **k: calls.owner if value == calls.login_blob else
-                        next((e for e in (A, B) if value == blob("claude", e)), None))
 
     def login(argv, *, env):
         assert not ctx._store_lock_held()
@@ -225,10 +234,9 @@ def test_native_signin_passes_requested_seat_to_terminal(ctx, monkeypatch):
     assert launched == [((ctx, "claude"), {"seat": B, "name": None})]
 
 
-@pytest.mark.parametrize("stored", ["{}", "[]", "null", "broken", '{"claudeAiOauth":{"refreshToken":3}}'])
-def test_unknown_claude_credentials_do_not_prove_sharing(ctx, fakes, stored):
-    seed(ctx, "claude", B)
-    ctx.set_live("claude", stored)
+def test_unknown_claude_credentials_do_not_block_logout(ctx, fakes):
+    """An unknown Claude token does not prevent stock auth logout from running."""
+    ctx.set_live("claude", "{}")
     launcher.exec_stock(ctx, "claude", ["auth", "logout"])
     assert len(fakes.revokes) == 1
 
@@ -295,8 +303,7 @@ def test_auth_status_and_help_remain_stock(ctx, fakes, tool, args):
 
 
 @pytest.mark.parametrize("tool,args", [("codex", ["logout"]), ("claude", ["auth", "logout"])])
-def test_missing_stock_login_uses_stock_logout_without_profile(ctx, fakes, monkeypatch, tool, args):
-    monkeypatch.setattr(identity, "claude_profile_email", lambda *a, **k: pytest.fail("no credentials to identify"))
+def test_missing_stock_login_uses_stock_logout_without_profile(ctx, fakes, tool, args):
     launcher.exec_stock(ctx, tool, args)
     assert len(fakes.revokes) == 1
     assert not ctx.load_state().data["tools"][tool].get("stock_logged_out")
@@ -319,9 +326,8 @@ def test_signin_falls_back_to_official_cli_on_path(ctx, fakes, tool):
     assert_clean(ctx, fakes)
 
 
-def test_codex_signin_does_not_probe_claude(ctx, fakes, monkeypatch):
+def test_codex_signin_does_not_probe_claude(ctx, fakes):
     ctx.set_live("claude", blob("claude", B))
-    monkeypatch.setattr(identity, "claude_profile_email", lambda *a, **k: pytest.fail("unrelated tool"))
     assert cli.main(["signin", "codex"]) == 0
 
 

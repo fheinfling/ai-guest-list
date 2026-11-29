@@ -6,15 +6,12 @@ from datetime import timedelta
 
 import pytest
 
-from acctsw import accounts, bridge, claudesync, seatkind
+from acctsw import accounts, bridge, seatkind
 from acctsw import usage as U
 from acctsw.usage import SignIn, Usage
 from acctsw.util import iso, now
-from tests.conftest import make_claude_blob, make_codex_blob
+from tests.conftest import make_codex_blob
 from tests.test_auto_handoff import probe, seed
-from tests.test_signin import (BLANKED, LIVE_REFRESH, _age_attempt, _claude, _counting, _flag, _ms,
-                               _seed_claude, _sign_out, _lock_keychain)
-from tests.test_usage import claude_ok_body
 
 
 def _add(ctx, email):
@@ -38,78 +35,10 @@ def test_login_usable_answers_a_real_false_for_every_unusable_shape():
         assert U.login_usable(tool, blob) is False, (tool, blob)
 
 
-def test_only_claude_blobs_state_a_refresh_expiry():
-    blob = _claude(refresh_expires=_ms(timedelta(days=3)))
-    assert U.signin_expires_at("claude", blob) is not None
-    assert U.signin_expires_at("codex", blob) is None
-
-
 def test_signin_verdict_is_immutable():
     verdict = SignIn(False)
     with pytest.raises(Exception):
         verdict.signed_out = True
-
-
-def test_classify_signin_judges_the_login_at_the_clock_it_was_given():
-    past = now() - timedelta(days=2)
-    blob = _claude(access="t", refresh="", expires=_ms(-timedelta(days=1)))
-    assert U.classify_signin("claude", [blob], past).signed_out is False
-    assert U.classify_signin("claude", [blob]).signed_out is True
-
-
-def test_claude_login_present_and_wiped_answer_a_real_false():
-    assert U.claude_login_present(None) is False
-    assert U.claude_login_present(json.dumps({"claudeAiOauth": "x"})) is False
-    assert U.claude_login_wiped(None) is False
-    assert U.claude_login_wiped("garbage") is False
-
-
-def _with_expiry(ms, access="a"):
-    return _claude(access=access, refresh="r", expires=ms)
-
-
-def test_launch_login_offers_nothing_when_the_snapshot_is_no_login_either():
-    assert U.claude_launch_login(None, lambda: None, None) is None
-    assert U.claude_launch_login(None, lambda: "{}", None) is None
-    assert U.claude_launch_login(BLANKED, lambda: BLANKED, None) is None
-
-
-def test_launch_login_compares_the_snapshot_to_the_last_seen_login_by_expiry():
-    older, same, newer = (_with_expiry(1000.0, "o"), _with_expiry(2000.0, "s"),
-                          _with_expiry(3000.0, "n"))
-    last = _with_expiry(2000.0, "last")
-    assert claudesync.expiry(last) == claudesync.expiry(same)
-    # not wiped (item simply absent): an equal expiry is not older, so it may be installed
-    assert U.claude_launch_login(None, lambda: same, last) == ("snapshot", same)
-    assert U.claude_launch_login(None, lambda: newer, last) == ("snapshot", newer)
-    assert U.claude_launch_login(None, lambda: older, last) is None
-    # Claude wiped the item: the snapshot must be strictly newer than what it just proved dead
-    wiped = json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}})
-    assert U.claude_launch_login(wiped, lambda: same, last) is None
-    assert U.claude_launch_login(wiped, lambda: newer, last) == ("snapshot", newer)
-    # an expiry that cannot be read proves nothing fresher
-    unstated = json.dumps({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r"}})
-    assert U.claude_launch_login(None, lambda: unstated, last) is None
-
-
-def test_signin_for_classifies_at_the_given_clock(ctx):
-    _seed_claude(ctx)
-    ctx.snapshot_set("claude", "a@test", BLANKED)
-    blob = _claude(access="t", refresh="r", expires=_ms(-timedelta(days=1)),
-                   refresh_expires=_ms(-timedelta(days=1)))
-    verdict, _digest, login = U._signin_for(ctx, "claude", "a@test", blob,
-                                            now() - timedelta(days=2))
-    assert verdict.signed_out is False and login == blob
-
-
-def test_a_quarantined_claude_home_is_signed_out_whatever_its_bytes(ctx):
-    _seed_claude(ctx)
-    home = ctx.claude_home("a@test")
-    home.mkdir(parents=True, exist_ok=True)
-    (home / ".acctsw-quarantined").write_text("")
-    blob = _claude(access="t", refresh="r")
-    assert U._signin_for(ctx, "claude", "a@test", blob) == (
-        SignIn(True), U._credential_digest(blob), None)
 
 
 def test_a_codex_seat_is_not_judged_by_a_claude_home_that_happens_to_exist(ctx):
@@ -120,14 +49,6 @@ def test_a_codex_seat_is_not_judged_by_a_claude_home_that_happens_to_exist(ctx):
     blob = make_codex_blob("a@x.com")
     assert U._signin_for(ctx, "codex", "a@x.com", blob) == (
         SignIn(False), U._credential_digest(blob), blob)
-
-
-def test_a_usable_blob_is_digested_alone_not_with_its_snapshot(ctx):
-    _seed_claude(ctx)
-    ctx.snapshot_set("claude", "a@test", LIVE_REFRESH)
-    blob = _claude(access="t", refresh="r")
-    _verdict, digest, login = U._signin_for(ctx, "claude", "a@test", blob)
-    assert digest == U._credential_digest(blob) and login == blob
 
 
 # --- dead-credential backoff ------------------------------------------------------------------
@@ -148,42 +69,6 @@ def test_dead_unchanged_is_exactly_bounded_by_max_backoff():
     assert U._dead_unchanged(None, "d", at) is False
 
 
-def test_forced_refresh_retries_a_dead_credential_that_has_not_changed(ctx):
-    _seed_claude(ctx)
-    _sign_out(ctx, "a@test")
-    U.refresh_live(ctx, "claude", only="a@test", get=_counting([]), user_agent="test")
-    summary = U.refresh(ctx, ctx.load_state(), "claude", only="a@test", force=True,
-                        get=_counting([]), user_agent="test")
-    assert summary["claude"]["a@test"] == "no_token"
-    _age_attempt(ctx, "a@test", U.USAGE_MIN_REFRESH_SECONDS * 4)
-    summary = U.refresh(ctx, ctx.load_state(), "claude", only="a@test",
-                        get=_counting([]), user_agent="test")
-    assert summary["claude"]["a@test"] == "cached"
-
-
-def test_a_credential_read_that_fails_during_the_commit_is_reported_unreadable(ctx, monkeypatch):
-    # Claude no longer makes network calls; get() is never invoked so the keychain
-    # never locks during the request. For Claude, refresh_live always returns "cached".
-    _seed_claude(ctx)
-
-    def get(url, headers, timeout):
-        _lock_keychain(ctx, monkeypatch)   # never reached for Claude OAuth seats
-        return 200, claude_ok_body()
-    summary = U.refresh_live(ctx, "claude", only="a@test", force=True, get=get, user_agent="test")
-    assert summary["claude"]["a@test"] == "cached"
-
-
-def test_a_successful_detached_poll_updates_signin_state(ctx):
-    # Claude no longer makes network calls; refresh_live returns "cached" (not "ok") and
-    # updates the signin state without binding a credential_digest from a network fetch.
-    _seed_claude(ctx)
-    summary = U.refresh_live(ctx, "claude", only="a@test", force=True, get=_counting([]),
-                             user_agent="test")
-    assert summary["claude"]["a@test"] == "cached"
-    seat = ctx.load_state().get_seat("claude", "a@test")
-    assert seat["signin"] is not None   # signin state updated
-
-
 def test_error_streak_counts_consecutive_transient_failures(ctx):
     _add(ctx, "a@x.com")
     state = ctx.load_state()
@@ -192,36 +77,6 @@ def test_error_streak_counts_consecutive_transient_failures(ctx):
         U.store_fetch(state, "codex", "a@x.com", Usage(error="network", fetched_at=iso(now())))
         streaks.append(state.get_seat("codex", "a@x.com")["usage"]["error_streak"])
     assert streaks == [1, 2, 3]
-
-
-# --- notices ----------------------------------------------------------------------------------
-
-def test_notice_titles_name_the_seat_or_fall_back_to_its_address_local_part(ctx):
-    state = _seed_claude(ctx)
-    state.get_seat("claude", "a@test")["name"] = None
-    _flag(state, "a@test", True)
-    assert accounts.take_signin_notices(state)[0][0]["title"].startswith("a needs you")
-    state.get_seat("claude", "b@test")["name"] = "Work"
-    _flag(state, "b@test", True)
-    assert accounts.take_signin_notices(state)[0][0]["title"].startswith("Work needs you")
-
-
-def test_bridge_notices_with_nothing_new_take_no_lock_and_return_a_list(ctx, monkeypatch):
-    _seed_claude(ctx)
-
-    def locked():
-        raise AssertionError("the quiet path must not take the state lock")
-    monkeypatch.setattr(ctx, "locked", locked)
-    assert bridge._take_signin_notices(ctx) == []
-
-
-def test_bridge_notices_are_returned_and_their_marks_persist(ctx):
-    state = _seed_claude(ctx)
-    _flag(state, "a@test", True)
-    state.save()
-    assert len(bridge._take_signin_notices(ctx)) == 1
-    assert ctx.load_state().get_seat("claude", "a@test")["signin_notified"]["signed_out"] is True
-    assert bridge._take_signin_notices(ctx) == []
 
 
 # --- crossings --------------------------------------------------------------------------------

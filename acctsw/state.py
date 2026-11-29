@@ -47,8 +47,10 @@ STATE_VERSION = 1
 # then refuses to write its old format over the new one (the 1.1.x engine wrote Claude's item
 # base64 and signed every session out). Engines from before this guard ignore the stamp — the
 # app's wrapper/session drift warnings cover those. 1.3.1: raw-JSON Claude items (#63),
-# per-account Claude homes (1.3.0) and isolated sign-in (1.3.1).
-MIN_CREDENTIAL_WRITER = "1.3.1"
+# per-account Claude homes (1.3.0) and isolated sign-in (1.3.1). 1.12.0: Claude credentials
+# never stored or copied — older engines that write Claude snapshots or stock-mirror bytes must
+# stop (compliance/5-no-token-storage).
+MIN_CREDENTIAL_WRITER = "1.12.0"
 
 # Escape hatch for a deliberate downgrade. Moving credentials with an engine the store says is too
 # old is exactly the corruption the guard exists to stop, so it is never implied.
@@ -109,7 +111,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "theme": "light",         # the design default
     "confirm_key_switch": True,  # consent for each hop onto metered API usage
     "key_fallback": False,    # metered seats must be explicitly opted into
-    "keep_warm": True,        # let Claude Code renew idle parked seats before access expires
     "crossing_auto": False,   # business<->personal switches happen without asking each time
     "update_tools": True,     # install CLI updates; idle supervisors resume on the new binary
     "engine_restart": True,   # an idle session restarts itself onto a newer engine and resumes
@@ -117,9 +118,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 # User decision 2026-11-20: these behaviours are permanent, overriding older stored values.
 # Keep writing the keys so OLDER engines still running in terminals read the same values.
+# keep_warm was removed in compliance/5: Claude logins live in seat folders only; there is
+# nothing for the engine to warm up independently.
 FORCED_SETTINGS = {
     "engine_restart": True,
-    "keep_warm": True,
     "notify": True,
 }
 
@@ -158,12 +160,18 @@ class State:
         # Drop settings that only existed for the removed in-place proxy.
         settings.pop("in_place_switch", None)
         settings.pop("in_place_cross_tier", None)
+        # keep_warm removed in compliance/5: Claude logins live in seat folders only.
+        settings.pop("keep_warm", None)
         settings.update(FORCED_SETTINGS)
         data["settings"] = settings
         # Drop per-tool proxy-only state that may still exist in older store files.
         for t in TOOLS:
             data["tools"][t].pop("tier_approvals", None)
             data["tools"][t].pop("tier_requests", None)
+        # Drop Claude-only compliance/5 state fields from older store files.
+        data["tools"]["claude"].pop("captured_stock_digest", None)
+        for _seat in data["tools"]["claude"]["accounts"].values():
+            _seat.pop("warm", None)
         return cls(path=path, data=data)
 
     def save(self) -> None:

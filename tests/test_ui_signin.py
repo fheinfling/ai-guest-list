@@ -39,8 +39,10 @@ def test_a_taken_name_keeps_the_login_and_says_to_rename(ctx, fakes, capsys, too
     email = "seat@example.com"
     fakes.owner, fakes.login_blob = email, blob(tool, email)
     other_tool = "claude" if tool == "codex" else "codex"
-    accounts.add(ctx, ctx.load_state(), other_tool, name="Taken", email="other@example.com",
-                 blob=blob(other_tool, "other@example.com"))
+    state = ctx.load_state()
+    other_seat = state.upsert_seat(other_tool, "other@example.com")
+    other_seat["name"] = "Taken"
+    state.save()
     assert cli.main(["signin", tool, "--name", "taken"]) == 0
     state = ctx.load_state()
     assert state.active(tool) == email

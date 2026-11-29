@@ -19,7 +19,6 @@ from . import TOOLS, __version__, build_number
 from . import accounts as acct
 from . import claudehome as claudehome_mod
 from . import engine as engine_mod
-from . import identity as identity_mod
 from . import install as install_mod
 from . import handoff as handoff_mod
 from . import keyseats as keyseats_mod
@@ -32,7 +31,7 @@ from . import seatkind
 from . import session as session_mod
 from . import usage as usage_mod
 from .context import Context
-from .errors import AcctswError, CannotIdentify, NoLiveCreds
+from .errors import AcctswError
 from .selection import choose
 from .switch import sync_back
 from .switch import switch as do_switch
@@ -45,30 +44,6 @@ TOGGLE_KEYS = {
     "auto_switch", "restart_app", "supervise_shell",
     "confirm_key_switch", "key_fallback", "crossing_auto", "update_tools",
 }
-
-_KEEP_WARM_LOCK = threading.Lock()
-
-
-def _start_keep_warm(ctx: Context) -> None:
-    """Reserve the worker before starting it: overlapping polls never queue more children."""
-    if not _KEEP_WARM_LOCK.acquire(blocking=False):
-        return
-
-    def worker():
-        try:
-            claudehome_mod.keep_warm(ctx)
-        except Exception as exc:
-            logging.getLogger(__name__).warning("Claude keep-warm worker failed (%s)",
-                                                type(exc).__name__)
-        finally:
-            _KEEP_WARM_LOCK.release()
-
-    try:
-        threading.Thread(target=worker, name="claude-keep-warm", daemon=True).start()
-    except Exception as exc:
-        _KEEP_WARM_LOCK.release()
-        logging.getLogger(__name__).warning("Claude keep-warm thread failed (%s)",
-                                            type(exc).__name__)
 
 
 _AUTH_REFRESH_LOCK = threading.Lock()
@@ -364,9 +339,9 @@ def _auto_switch_after_usage(ctx: Context, summary: dict[str, Any], *,
     input again under the flock immediately before the existing safe switch primitive runs.
     """
     def saved_blob(tool, email):
+        # Claude: credentials live only in seat homes; never read them (compliance/5).
         if tool == "claude":
-            from . import claudehome
-            return claudehome.load(ctx, email, strict=True)
+            return None
         return ctx.snapshot_get(tool, email, strict=True)
 
     excluded_by_tool = excluded_by_tool or {}
@@ -446,9 +421,6 @@ def _auto_switch_after_usage(ctx: Context, summary: dict[str, Any], *,
 
         try:
             candidate_digest_after = _blob_digest(saved_blob(tool, candidate))
-            if tool == "claude":
-                from . import claudehome
-                claudehome.prepare(ctx, candidate)
         except usage_mod.UNREADABLE:
             continue
         receipt_state = ctx.load_state()
@@ -457,15 +429,9 @@ def _auto_switch_after_usage(ctx: Context, summary: dict[str, Any], *,
             excluded_by_tool.setdefault(tool, {active}).add(candidate)
             return _auto_switch_after_usage(ctx, summary, excluded_by_tool=excluded_by_tool)
 
-        # Claude's identity query may block; resolve before taking the handoff lock.  `do_switch`
-        # verifies this exact blob again before it writes, so a login racing this probe is harmless.
         try:
-            if tool == "claude":
-                from . import claudesync
-                live_identity = claudesync.cached_identity(ctx, email=active)
-            else:
-                live_identity = None
-            outgoing_after = saved_blob(tool, active) if tool == "claude" else ctx.cred[tool].get_live(strict=True)
+            live_identity = None
+            outgoing_after = ctx.cred[tool].get_live(strict=True)
             candidate_after = saved_blob(tool, candidate)
         except usage_mod.UNREADABLE:
             continue
@@ -509,9 +475,6 @@ def _auto_switch_after_usage(ctx: Context, summary: dict[str, Any], *,
                     or not candidate_healthy):
                 continue
             if tool == "codex" and ctx.cred[tool].email_of(outgoing_after) != active:
-                continue
-            if tool == "claude" and (live_identity is None or live_identity.blob != outgoing_after
-                                      or email_key(live_identity.email or "") != email_key(active)):
                 continue
             # A business/personal crossing choose() let through was approved; this switch spends
             # a "once" approval in the same write, exactly as the launcher's hops do.
@@ -592,11 +555,6 @@ def handle(ctx: Context, message: dict) -> dict[str, Any]:
             from . import updater
             result = updater.check(ctx.data_dir, force=bool(message.get("force")))
             return {"ok": True, "update_check": result, "state": snapshot_state(ctx)}
-
-        if action == "claude_sync":
-            from . import claudesync
-            claudesync.converge(ctx)
-            return {"ok": True}
 
         if action in ("ready", "status", "dot"):
             return {"ok": True, "state": snapshot_state(ctx)}
@@ -708,9 +666,6 @@ def handle(ctx: Context, message: dict) -> dict[str, Any]:
 
         if action == "switch":
             tool = message["tool"]
-            if tool == "claude":
-                from . import claudehome
-                claudehome.prepare(ctx, message["email"])
             with ctx.locked():
                 state = ctx.load_state()
                 do_switch(ctx, state, tool, message["email"], manual=True,
@@ -744,12 +699,6 @@ def handle(ctx: Context, message: dict) -> dict[str, Any]:
             scope = message.get("scope", "all")
             if scope not in ("active", "all"):
                 return {"ok": False, "error": f"bad usage scope: {scope}"}
-            # Claude profile lookup is needed only when live Keychain bytes differ from the active
-            # snapshot.  Normal 30-second card refreshes avoid that potentially 10s request.
-            # All credential/identity probes happen before the flock.
-            if message.get("tool") in (None, "claude"):
-                from . import claudesync
-                claudesync.converge(ctx)
             before = ctx.load_state()
             requested_tool = message.get("tool")
             want_codex = requested_tool in (None, "codex")
@@ -759,20 +708,6 @@ def handle(ctx: Context, message: dict) -> dict[str, Any]:
             codex_session_live = (session_mod.active_session(ctx.data_dir, "codex")
                                    if want_codex else None)
             unreadable = set()
-            if want_claude and before.accounts("claude"):
-                active_claude = before.active("claude")
-                try:
-                    # Probe the stock Keychain item to detect locked/unreadable credentials.
-                    # Unreadable seats are excluded from refresh_live so a locked item doesn't
-                    # block other accounts or Codex handoff.
-                    ctx.cred["claude"].get_live(strict=True)
-                except usage_mod.UNREADABLE:
-                    if active_claude:
-                        unreadable.add(("claude", active_claude))
-                claude_ua = usage_mod.claude_user_agent(ctx.claude_bin)
-            else:
-                active_claude = None
-                claude_ua = P.CLAUDE_USER_AGENT_FALLBACK
             with ctx.locked():
                 state = ctx.load_state()
                 # A supervised Codex session owns its per-account home and rotates tokens there.
@@ -789,10 +724,9 @@ def handle(ctx: Context, message: dict) -> dict[str, Any]:
             summary = usage_mod.refresh_live(
                 ctx, requested_tool, only=message.get("only"),
                 active_only=(scope == "active"), force=bool(message.get("force", False)),
-                user_agent=claude_ua, unreadable=unreadable,
+                unreadable=unreadable,
             )
             if want_claude:
-                _start_keep_warm(ctx)
                 _start_auth_refresh(ctx)
                 # Collect local status-line recordings and store them into state so the UI
                 # reflects the most recent live readings without network calls.
@@ -888,25 +822,16 @@ def handle(ctx: Context, message: dict) -> dict[str, Any]:
                     "state": snapshot_state(ctx)}
 
         if action == "snapshot":
-            # called after the user completed the official login in Terminal
+            # Codex only: called after the user completed the official login in Terminal.
+            # Claude seats are added via `acctsw signin claude` (claudeseat.signin), never snapshot.
             tool = message["tool"]
-            email = message.get("email")
-            live = None
             if tool == "claude":
-                # Resolve the token owner before the flock and pass the exact bytes into add(),
-                # closing both the HTTP lock stall and a login TOCTOU.
-                resolved = identity_mod.claude_live_identity(ctx)
-                if not resolved.blob:
-                    raise NoLiveCreds(
-                        "no live claude credentials — run `acctsw signin claude`"
-                    )
-                if not resolved.email:
-                    raise CannotIdentify("could not determine the account email for claude")
-                live, email = resolved.blob, resolved.email
+                return {"ok": False, "error": "Claude seats are added via `acctsw signin claude`"}
+            email = message.get("email")
             with ctx.locked():
                 state = ctx.load_state()
                 seat = acct.add(ctx, state, tool, name=message.get("name"),
-                                email=email, blob=live)
+                                email=email, blob=None)
             return {"ok": True, "celebrate": True, "added": seat["email"],
                     "state": snapshot_state(ctx)}
 

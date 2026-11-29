@@ -43,10 +43,15 @@ def test_shared_account_warning_rides_the_nested_state(ctx):
 def test_usage_reconciles_codex_identity_before_poll(ctx, monkeypatch):
     """A usage poll calls reconcile_codex for Codex. Claude no longer uses stock reconciliation
     (step 4: per-home credential items; reconcile_claude is a no-op stub)."""
+    from acctsw.claudehome import new_home_id
     seen = []
-    ctx.cred["claude"].set_live(make_claude_blob("max"))
-    acct.add(ctx, ctx.load_state(), "claude", email="c@x.com")
-    ctx.cred["claude"].set_live(make_claude_blob("pro"))
+    state = ctx.load_state()
+    seat = state.upsert_seat("claude", "c@x.com")
+    if not seat.get("home"):
+        seat["home"] = new_home_id()
+    seat.setdefault("auth", {"logged_in": True, "email": "c@x.com",
+                             "checked_at": "2026-01-01T00:00:00Z"})
+    state.save()
     monkeypatch.setattr(acct, "reconcile_codex", lambda _ctx, _state: seen.append("codex"))
     monkeypatch.setattr(bridge.usage_mod, "refresh_live",
                         lambda _ctx, _tool=None, **_kwargs: {"codex": {}, "claude": {}})
@@ -126,16 +131,15 @@ def test_usage_scope_and_target_are_forwarded_to_detached_refresh(ctx, monkeypat
 
 
 def test_targeted_codex_usage_does_not_probe_claude(ctx, monkeypatch):
-    ctx.cred["claude"].set_live(make_claude_blob())
-    acct.add(ctx, ctx.load_state(), "claude", email="c@x.com")
-    monkeypatch.setattr(
-        bridge.identity_mod, "claude_live_identity",
-        lambda _ctx: pytest.fail("targeted Codex refresh must not run Claude profile lookup"),
-    )
-    monkeypatch.setattr(
-        bridge.usage_mod, "claude_user_agent",
-        lambda _bin: pytest.fail("targeted Codex refresh must not run Claude --version"),
-    )
+    # compliance/5: targeted Codex usage must not touch Claude credentials or run Claude --version.
+    from acctsw.claudehome import new_home_id
+    state = ctx.load_state()
+    seat = state.upsert_seat("claude", "c@x.com")
+    if not seat.get("home"):
+        seat["home"] = new_home_id()
+    seat.setdefault("auth", {"logged_in": True, "email": "c@x.com",
+                             "checked_at": "2026-01-01T00:00:00Z"})
+    state.save()
     monkeypatch.setattr(bridge.usage_mod, "refresh_live", lambda *_args, **_kwargs: {})
     assert bridge.handle(ctx, {"action": "usage", "tool": "codex", "force": True})["ok"] is True
 
@@ -597,60 +601,6 @@ def test_adopt_engine_replaces_the_stale_wrapper_with_consent(ctx, monkeypatch):
     assert (bindir / "acctsw").read_text() == inst.engine_script()
 
 
-@pytest.mark.parametrize("location", ["stock", "home", "snapshot"])
-@pytest.mark.parametrize("failure", ["keychain", "os"])
-def test_unreadable_claude_item_does_not_block_usage_or_codex_handoff(ctx, monkeypatch,
-                                                                    location, failure):
-    from copy import deepcopy
-    from acctsw.keychain import KeychainError
-    from tests.test_usage import claude_ok_body, codex_ok_body
-
-    _add(ctx, "spare@x.com")
-    _add(ctx, "active@x.com")
-    for email in ("healthy@claude", "locked@claude"):
-        ctx.cred["claude"].set_live(make_claude_blob().replace('"x"', json.dumps(email)))
-        acct.add(ctx, ctx.load_state(), "claude", email=email)
-    item = ctx.cred["claude"] if location == "stock" else ctx.claude_cred("locked@claude")
-    target = (item.service, item.account)
-    if location == "snapshot":
-        item.keychain.delete(item.service, item.account)
-        target = (ctx.keychain_service, ctx.snapshot_key("claude", "locked@claude"))
-    before = deepcopy(ctx.load_state().get_seat("claude", "locked@claude"))
-    stored = dict(ctx.keychain._store)
-    original = ctx.keychain.get_raw
-
-    def read(service, account, **kwargs):
-        if (service, account) == target:
-            raise (KeychainError if failure == "keychain" else OSError)("locked")
-        return original(service, account, **kwargs)
-
-    monkeypatch.setattr(ctx.keychain, "get_raw", read)
-    fetched = []
-
-    def get(url, headers, timeout):
-        fetched.append(headers.get("Authorization"))
-        if "anthropic" in url:
-            return 200, claude_ok_body()
-        limited = headers.get("ChatGPT-Account-Id") == "acct:active@x.com"
-        return 200, codex_ok_body(primary=100 if limited else 20,
-                                  p_reset=iso(now() + timedelta(hours=2)))
-
-    refresh = bridge.usage_mod.refresh_live
-    monkeypatch.setattr(bridge.usage_mod, "refresh_live", lambda *args, **kwargs:
-                        refresh(*args, **{**kwargs, "get": get, "user_agent": "test"}))
-    result = bridge.handle(ctx, {"action": "usage", "force": True})
-    assert result["ok"] is True
-    assert result["refresh"]["codex"] == {"spare@x.com": "ok", "active@x.com": "ok"}
-    # Claude usage is now local (no network calls to the endpoint).
-    assert "claude" in result["refresh"]
-    assert "Bearer healthy@claude" not in fetched
-    assert result["auto_switch"]["to"] == "spare@x.com"
-    # Locked credential does not block Codex or crash the usage poll.
-    assert ctx.load_state().get_seat("claude", "locked@claude") == before
-    assert "Bearer locked@claude" not in fetched
-    assert ctx.keychain._store == stored
-
-
 @pytest.mark.parametrize("read_number", [1, 2, 3])
 @pytest.mark.parametrize("error_type", [OSError, KeychainError])
 def test_unreadable_handoff_receipt_keeps_selection(ctx, monkeypatch, read_number, error_type):
@@ -682,21 +632,3 @@ def test_unreadable_handoff_receipt_keeps_selection(ctx, monkeypatch, read_numbe
     assert ctx.state_file.read_bytes() == before
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
-def test_unreadable_reconciliation_does_not_abort_poll(ctx, monkeypatch, tool):
-    from acctsw.keychain import KeychainError
-    ctx.cred["claude"].set_live(make_claude_blob())
-    acct.add(ctx, ctx.load_state(), "claude", email="a@claude")
-    ctx.cred["claude"].set_live(make_claude_blob("pro"))
-    monkeypatch.setattr(bridge.identity_mod, "claude_live_identity", lambda *args, **kwargs:
-                        bridge.identity_mod.ClaudeLiveIdentity(ctx.cred["claude"].get_live(), None))
-
-    def unreadable(*args, **kwargs):
-        raise KeychainError("locked during reconciliation")
-
-    monkeypatch.setattr(acct, "reconcile_" + tool, unreadable)
-    calls = []
-    monkeypatch.setattr(bridge.usage_mod, "refresh_live", lambda *args, **kwargs:
-                        calls.append(True) or {})
-    assert bridge.handle(ctx, {"action": "usage"})["ok"] is True
-    assert calls == [True]

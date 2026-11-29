@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import TOOLS, identity, seatkind, session
+from . import TOOLS, seatkind, session
 from .context import Context
 from .errors import AcctswError, CannotIdentify, NoLiveCreds
 from .selection import choose
@@ -68,54 +68,42 @@ def rename(ctx: Context, state: State, tool: str, email: str, name: str) -> dict
 
 
 def plan_of(tool: str, blob: str | None) -> str | None:
-    """Best-effort plan/tier from a credential blob (codex JWT / claude oauth)."""
-    if not blob:
+    """Best-effort plan/tier from a credential blob (codex JWT only)."""
+    if not blob or tool != "codex":
         return None
     try:
         d = json.loads(blob)
     except (json.JSONDecodeError, TypeError):
         return None
-    raw = None
-    if tool == "codex":
-        p = jwt_payload((d.get("tokens") or {}).get("id_token", ""))
-        raw = (p.get("https://api.openai.com/auth") or {}).get("chatgpt_plan_type") or p.get("chatgpt_plan_type")
-    else:
-        raw = (d.get("claudeAiOauth") or {}).get("subscriptionType")
+    p = jwt_payload((d.get("tokens") or {}).get("id_token", ""))
+    raw = (p.get("https://api.openai.com/auth") or {}).get("chatgpt_plan_type") or p.get("chatgpt_plan_type")
     return _PLAN_LABELS.get(str(raw).lower(), str(raw).title()) if raw else None
 
 
 def add(ctx: Context, state: State, tool: str, *, name: str | None = None,
         email: str | None = None, blob: str | None = None) -> dict[str, Any]:
-    """Snapshot the currently-live account for ``tool`` into a seat.
+    """Snapshot the currently-live account for ``tool`` into a seat (Codex only after step 5).
 
-    The caller is expected to have signed in via the official flow first (so the live creds are
-    the account being added). After adding, that account becomes the active seat (it *is* live).
+    Claude seats are managed by ``claudeseat.signin`` which calls ``state.upsert_seat`` directly
+    and never reads credential bytes. Callers must not invoke add() for Claude.
 
     ``blob`` lets a caller that already read the live creds (under a lock) pass the EXACT bytes to
     snapshot, closing a TOCTOU where a second get_live() here could read a different account than the
     caller validated the email from. When ``blob`` is given, ``email`` should be too (this does not
     re-derive it). When omitted, the live creds are read here as before.
     """
+    if tool == "claude":
+        raise AcctswError("Claude seats are added via `acctsw signin claude`")
     live = blob if blob is not None else ctx.cred[tool].get_live()
     if not live:
         raise NoLiveCreds(f"no live {tool} credentials — run `acctsw signin {tool}`")
-    if tool == "claude" and not email:
-        # Claude identity is resolved via claudeauth.status (step 4+), not the profile endpoint.
-        # Callers that have an email (e.g. claudeseat.signin) pass it explicitly.
-        raise CannotIdentify(
-            "could not determine the account email for claude — run `acctsw signin claude`")
-    em = email or identity.live_email(ctx, tool)
+    from .credlocations import codex_jwt_email
+    em = email or codex_jwt_email(live)
     if not em:
         raise CannotIdentify(f"could not determine the account email for {tool}")
-    if tool == "claude":
-        em = next((known for known in state.accounts(tool) if email_key(known) == email_key(em)), em)
     if name is not None:
         name = validated_name(state, tool, em, name)
     ctx.snapshot_set(tool, em, live)
-    if tool == "claude":
-        from . import claudehome
-        claudehome.save(ctx, em, live)
-        state.data["tools"][tool]["captured_stock_digest"] = _claude_digest(live)
     seat = state.upsert_seat(tool, em, name=name, plan=plan_of(tool, live))
     if name is not None:
         # upsert_seat ignores falsy names; set_seat_name also handles clearing the name.
@@ -188,21 +176,6 @@ def reconcile_codex(ctx: Context, state: State) -> str | None:
         state.save()
     return em
 
-
-def _claude_digest(blob: str) -> str:
-    import hashlib
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
-
-
-def reconcile_claude(
-        ctx: Context, state: State,
-        *, live_identity: identity.ClaudeLiveIdentity | None = None) -> str | None:
-    """Stub: Claude seats use per-home credential items; stock reconciliation is no longer done.
-
-    Claude identity is resolved via claudeauth.status (step 4+). This function is retained
-    so call sites in switch.py and bridge.py compile; it is a no-op until step 5 removes it.
-    """
-    return None
 
 
 def remove(ctx: Context, state: State, tool: str, email: str) -> bool:

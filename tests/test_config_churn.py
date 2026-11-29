@@ -364,26 +364,6 @@ def test_compromised_lock_defers_and_never_releases_successors_lock(ctx, monkeyp
     assert lock.is_dir() is successor  # any replacement belongs to the successor, not ours
 
 
-def test_stock_identity_mirror_also_uses_global_lock(ctx, monkeypatch):
-    from acctsw.errors import AcctswError
-    canonical, paths = prepare(ctx)
-    lock = Path(str(canonical) + ".lock"); lock.mkdir()
-    original = canonical.read_bytes()
-    with pytest.raises(AcctswError, match="busy"):
-        H.mirror_identity(ctx, "a@test")
-    assert canonical.read_bytes() == original
-    lock.rmdir()
-    write = H.atomic_write_text
-    def record(p, text, **kw):
-        assert lock.is_dir()
-        return write(p, text, **kw)
-    monkeypatch.setattr(H, "atomic_write_text", record)
-    H.mirror_identity(ctx, "a@test")
-    assert read(canonical)["oauthAccount"] == profile("a@test")
-    assert read(canonical)["projects"]["/work"]["lastCost"] == CHURN["lastCost"]
-    assert not lock.exists()
-
-
 def test_pending_intent_can_create_missing_canonical_parent(ctx):
     ctx.claude_real = ctx._claude_real / "new" / "nested"
     home = ctx.claude_home("a@test")

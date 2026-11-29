@@ -13,11 +13,20 @@ from __future__ import annotations
 
 from collections import Counter
 
+from dataclasses import dataclass
+
 from .context import Context
 from .errors import MissingSnapshot, UnknownSeat
-from .identity import ClaudeLiveIdentity
 from .state import State
 from .util import iso, now
+
+
+@dataclass(frozen=True)
+class ClaudeLiveIdentity:
+    """Retained for call sites that pass live_identity through; always None after step 5."""
+    blob: str | None
+    email: str | None
+    retry_after: float | None = None
 
 
 def sync_back(ctx: Context, state: State, tool: str, *,
@@ -83,25 +92,19 @@ def switch(ctx: Context, state: State, tool: str, email: str, *, sync: bool = Tr
     if sync:
         sync_back(ctx, state, tool, live_identity=live_identity)
 
-    # 2. install chosen account's stored creds into the canonical location (the active mirror)
+    # 2. install chosen account's stored creds into the canonical location (the active mirror).
+    # Claude: credentials live only in each seat's own home; there is no blob to install and no
+    # stock Keychain item to write.  Just set up the home's symlinks and merge its config.
     if tool == "claude":
         from . import claudehome
-        if not ctx._store_lock_held():
-            claudehome.prepare(ctx, email)
         claudehome.ensure_home(ctx, email)
-        blob = claudehome.load(ctx, email)
     else:
         blob = ctx.snapshot_get(tool, email)
-    if blob is None:
-        raise MissingSnapshot(f"stored creds for {tool}:{email} not found — re-add this seat")
-    if mirror and (manual or not state.data["tools"][tool].get("stock_logged_out")):
-        if tool == "claude":
-            claudehome.mirror_identity(ctx, email)
-        ctx.set_live(tool, blob)
-        state.data["tools"][tool].pop("stock_logged_out", None)
-        if tool == "claude":
-            from .accounts import _claude_digest
-            state.data["tools"][tool]["captured_stock_digest"] = _claude_digest(blob)
+        if blob is None:
+            raise MissingSnapshot(f"stored creds for codex:{email} not found — re-add this seat")
+        if mirror and (manual or not state.data["tools"][tool].get("stock_logged_out")):
+            ctx.set_live(tool, blob)
+            state.data["tools"][tool].pop("stock_logged_out", None)
 
     # 3. record active
     state.set_active(tool, email)

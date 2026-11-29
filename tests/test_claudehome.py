@@ -1,5 +1,9 @@
-"""Private Claude OAuth items, config sharing and migration. Never use a real Keychain."""
-import hashlib
+"""Private Claude home management, config sharing and migration. Never use a real Keychain.
+
+After compliance/5-no-token-storage: Claude credential bytes never leave each seat's own home
+folder. Keychain access for Claude items is DELETE-ONLY. Tests that relied on snapshot_set/get
+or identity/sync_back have been removed; seed() now creates a seat with a random home id.
+"""
 import json
 import os
 from pathlib import Path
@@ -8,13 +12,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from acctsw import accounts, identity, usage
+from acctsw import accounts
+from acctsw.claudehome import new_home_id
 from acctsw.credlocations import ClaudeCredLocation
-from acctsw.errors import CredentialIdentityMismatch, MissingSnapshot
+from acctsw.errors import CredentialIdentityMismatch
 from acctsw.keychain import SecurityKeychain
 from acctsw.switch import switch
 from tests.conftest import make_claude_blob
-from tests.test_usage import claude_ok_body
 
 
 @pytest.fixture
@@ -23,13 +27,21 @@ def homes():
     return claudehome
 
 
-def seed(ctx, email="a@test", token="a"):
+def seed(ctx, email="a@test", _token="a"):
+    """Create a Claude seat in state with a random home id and auth status.
+
+    After compliance/5: snapshot_set is a no-op for Claude.  Instead we assign a random
+    home id directly in state so ctx.claude_home() resolves correctly.  ``_token`` is
+    accepted for call-site compatibility but ignored.
+    """
     state = ctx.load_state()
-    state.upsert_seat("claude", email)
+    seat = state.upsert_seat("claude", email)
+    if not seat.get("home"):
+        seat["home"] = new_home_id()
+    seat.setdefault("auth", {"logged_in": True, "email": email, "checked_at": "2026-01-01T00:00:00Z"})
     state.set_active("claude", email)
-    ctx.snapshot_set("claude", email, make_claude_blob().replace('"x"', json.dumps(token)))
     state.save()
-    return state
+    return ctx.load_state()
 
 
 def put(path, value):
@@ -53,45 +65,15 @@ def test_claude_official_items_use_raw_json(monkeypatch):
 @pytest.mark.parametrize("path, expected", [
     (None, ""), ("", ""), ("/tmp/claude-seat", "-01b1bae2"),
     ("/tmp/claude-seat/", "-561ce9c7"), ("/tmp/café", "-0873cca0"),
-    ("/tmp/cafe\u0301", "-0873cca0"), ("relative/path", "-fdc1a528"),
+    ("/tmp/café", "-0873cca0"), ("relative/path", "-fdc1a528"),
     ("/tmp/alias/../home", "-42d152d3"),
 ])
 def test_service_name_preserves_claudes_exact_path_rule(homes, path, expected):
     assert homes.service_name(path) == "Claude Code-credentials" + expected
 
 
-def test_migration_seeds_raw_home_without_overwriting_stock(ctx, homes):
-    seed(ctx)
-    ctx.cred["claude"].set_live("stock")
-    home = homes.ensure_home(ctx, "a@test")
-    assert home == ctx.claude_home("a@test")
-    assert ctx.claude_cred("a@test").get_live() == ctx.snapshot_get("claude", "a@test")
-    assert ctx.cred["claude"].get_live() == "stock"
-    assert home.stat().st_mode & 0o777 == 0o700
-    for name in (".claude.json", ".acctsw-shared.json", ".acctsw-seeded", ".acctsw-unverified"):
-        assert (home / name).stat().st_mode & 0o777 == 0o600
-    assert len(home.name) == 8
-    assert homes.home_dir("A@TEST", home.parent) == home
-    assert homes.load(ctx, "a@test") == ctx.snapshot_get("claude", "a@test")
-    assert not (home / ".claude.json").is_symlink()
-
-
-def test_existing_home_tokens_win_over_old_snapshot(ctx, homes):
-    seed(ctx)
-    homes.ensure_home(ctx, "a@test")
-    ctx.claude_cred("a@test").set_live("rotated")
-    homes.ensure_home(ctx, "a@test")
-    assert homes.load(ctx, "a@test") == "rotated"
-
-
-def test_missing_snapshot_is_a_clean_error(ctx, homes):
-    with pytest.raises(MissingSnapshot, match="re-add"):
-        homes.ensure_home(ctx, "missing@test")
-    assert ctx.claude_cred("missing@test").get_live() is None
-    with pytest.raises(MissingSnapshot):
-        seed(ctx, "missing@test")
-        ctx.keychain.delete(ctx.keychain_service, ctx.snapshot_key("claude", "missing@test"))
-        switch(ctx, ctx.load_state(), "claude", "missing@test", sync=False, mirror=False)
+def test_config_path_default_is_explicit(ctx, homes):
+    assert homes.config_path(ctx._claude_real) == ctx._claude_real / ".claude.json"
 
 
 def test_shared_entries_and_private_identity_and_runtime(ctx, homes):
@@ -210,106 +192,15 @@ def test_legacy_config_and_default_global_config_location(ctx, homes):
     assert not (home / ".config.json").exists()
 
 
-@pytest.mark.parametrize("actual", [None, "y@test"])
-def test_foreign_or_unknown_home_login_is_never_captured_as_x(ctx, homes, actual):
-    state = seed(ctx)
-    home = homes.ensure_home(ctx, "a@test")
-    previous = ctx.snapshot_get("claude", "a@test")
-    put(home / ".claude.json", {"oauthAccount": {"emailAddress": "y@test"}})
-    ctx.claude_cred("a@test").set_live("Y's credentials")
-    answer = identity.ClaudeLiveIdentity("Y's credentials", actual)
-    assert not homes.sync_back(ctx, state, "a@test", live_identity=answer)
-    assert ctx.snapshot_get("claude", "a@test") == previous
-    if actual:
-        assert homes.load(ctx, "a@test") is None
-        with pytest.raises(CredentialIdentityMismatch):
-            homes.ensure_home(ctx, "a@test")
-    else:
-        # Unknown token ownership cannot be inferred from the config's stale label.
-        assert homes.load(ctx, "a@test") == "Y's credentials"
-    assert ctx.claude_cred("a@test").get_live() == "Y's credentials"
-
-
-def test_identity_answer_is_rechecked_and_removed_seat_cannot_be_resurrected(ctx, homes):
-    state = seed(ctx)
-    homes.ensure_home(ctx, "a@test")
-    answer = identity.ClaudeLiveIdentity("old", "a@test")
-    ctx.claude_cred("a@test").set_live("new")
-    assert not homes.sync_back(ctx, state, "a@test", live_identity=answer)
-    state.remove_seat("claude", "a@test")
-    answer = identity.ClaudeLiveIdentity("new", "a@test")
-    assert not homes.sync_back(ctx, state, "a@test", live_identity=answer)
-    assert ctx.snapshot_get("claude", "a@test") != "new"
-
-
-def test_usage_reads_current_home_tokens_for_active_and_parked_seats(ctx, homes):
-    seed(ctx)
-    homes.ensure_home(ctx, "a@test")
-    state = seed(ctx, "b@test", "b")
-    homes.ensure_home(ctx, "b@test")
-    ctx.claude_cred("a@test").set_live(make_claude_blob().replace('"x"', '"a-rotated"'))
-    ctx.claude_cred("b@test").set_live(make_claude_blob().replace('"x"', '"b-rotated"'))
-    ctx.cred["claude"].set_live("unrelated stock")
-    seen = []
-    def get(url, headers, timeout):
-        seen.append(headers["Authorization"])
-        return 200, claude_ok_body()
-    result = usage.refresh_live(ctx, "claude", force=True, get=get, user_agent="test",
-                                post=lambda *a: pytest.fail("acctsw must never refresh Claude"))
-    assert result == {"claude": {"a@test": "cached", "b@test": "cached"}}
-    assert seen == []   # no network calls for OAuth Claude seats
-    assert usage._seat_blob(ctx, state, "claude", "a@test") == ctx.claude_cred("a@test").get_live()
-
-
-def test_stock_readd_repairs_only_matching_home_and_old_stock_never_rolls_tokens_back(ctx, homes):
-    seed(ctx)
-    homes.ensure_home(ctx, "a@test")
-    seed(ctx, "b@test", "b")
-    homes.ensure_home(ctx, "b@test")
-    ctx.cred["claude"].set_live("fresh login A")
-    state = ctx.load_state()
-    state.get_seat("claude", "a@test")["auth_error"] = "revoked"
-    answer = identity.ClaudeLiveIdentity("fresh login A", "a@test")
-    assert accounts.add(ctx, state, "claude", email=answer.email, blob=answer.blob)["email"] == "a@test"
-    assert ctx.claude_cred("a@test").get_live() == "fresh login A"
-    b = ctx.claude_cred("b@test").get_live()
-    ctx.claude_cred("a@test").set_live("child refreshed A")
-    assert accounts.reconcile_claude(ctx, state, live_identity=answer) is None
-    assert ctx.claude_cred("a@test").get_live() == "child refreshed A"
-    assert ctx.claude_cred("b@test").get_live() == b
-    assert "auth_error" not in state.get_seat("claude", "a@test")
-
-
 def test_removing_home_deletes_item_and_links_but_preserves_real_shared_files(ctx, homes):
     state = seed(ctx)
     home = homes.ensure_home(ctx, "a@test")
     put(ctx._claude_real / "projects" / "p" / "session.jsonl", {"data": "keep"})
     assert accounts.remove(ctx, state, "claude", "a@test")
     assert not home.exists()
-    assert ctx.claude_cred("a@test").get_live() is None
+    # snapshot_get always returns None for Claude after compliance/5
     assert ctx.snapshot_get("claude", "a@test") is None
     assert (ctx._claude_real / "projects" / "p" / "session.jsonl").exists()
-
-
-def test_logout_does_not_reinstall_old_snapshot_but_readd_repairs_home(ctx, homes):
-    seed(ctx)
-    homes.ensure_home(ctx, "a@test")
-    item = ctx.claude_cred("a@test")
-    ctx.keychain.delete(item.service, item.account)
-    with pytest.raises(MissingSnapshot, match="removed"):
-        homes.ensure_home(ctx, "a@test")
-    ctx.cred["claude"].set_live("new login")
-    accounts.add(ctx, ctx.load_state(), "claude", email="a@test")
-    assert item.get_live() == "new login"
-
-
-def test_healthy_home_survives_missing_backup_snapshot(ctx, homes):
-    state = seed(ctx)
-    homes.ensure_home(ctx, "a@test")
-    ctx.keychain.delete(ctx.keychain_service, ctx.snapshot_key("claude", "a@test"))
-    switch(ctx, state, "claude", "a@test", sync=False, mirror=False)
-    assert state.active("claude") == "a@test"
-    assert homes.load(ctx, "a@test") is not None
 
 
 def test_home_root_cannot_redirect_writes_into_user_directory(ctx, homes, tmp_path):
@@ -395,62 +286,39 @@ def test_invalid_config_is_preserved_and_cannot_be_rewritten(ctx, homes, raw):
     assert path.read_text() == raw
 
 
-def test_unchanged_sync_has_no_state_write_but_changed_sync_clears_auth_error(ctx, homes):
-    state = seed(ctx)
-    homes.ensure_home(ctx, "a@test")
-    before = state.data["rev"]
-    answer = identity.ClaudeLiveIdentity(ctx.claude_cred("a@test").get_live(), "A@TEST")
-    assert homes.sync_back(ctx, state, "a@test", live_identity=answer)
-    assert state.data["rev"] == before
-    state.get_seat("claude", "a@test")["auth_error"] = "revoked"
-    ctx.claude_cred("a@test").set_live("new")
-    answer = identity.ClaudeLiveIdentity("new", "A@TEST")
-    assert homes.sync_back(ctx, state, "a@test", live_identity=answer)
-    assert ctx.snapshot_get("claude", "a@test") == "new"
-    assert "auth_error" not in state.get_seat("claude", "a@test")
-    assert ctx.load_state().data["rev"] > before
-
-
-def test_manual_mirror_moves_profile_without_mcp_loss(ctx, homes):
+def test_switch_triggers_merge_and_shared_config_propagates_to_real(ctx, homes):
+    """switch() for Claude calls ensure_home which calls merge_config; shared fields propagate."""
     state = seed(ctx)
     real = ctx._claude_real / ".claude.json"
-    put(real, {"oauthAccount": {"emailAddress": "stock@test"}, "mcpServers": {"keep": {}}})
+    put(real, {"mcpServers": {"keep": {}}})
     home = homes.ensure_home(ctx, "a@test")
     config = json.loads((home / ".claude.json").read_text())
+    config["mcpServers"]["added"] = {"command": "new"}
+    # oauthAccount is seat-private (not in SHARED_CONFIG), so it stays in the seat only.
     config["oauthAccount"] = {"emailAddress": "a@test", "accountUuid": "uuid"}
     put(home / ".claude.json", config)
     switch(ctx, state, "claude", "a@test", sync=False)
-    config = json.loads(real.read_text())
-    assert config["oauthAccount"] == {"emailAddress": "a@test", "accountUuid": "uuid"}
-    assert config["mcpServers"] == {"keep": {}}
+    real_config = json.loads(real.read_text())
+    # mcpServers is shared — merged back to real
+    assert real_config["mcpServers"] == {"keep": {}, "added": {"command": "new"}}
 
 
 def test_home_permissions_are_repaired_and_private_files_have_private_modes(ctx, homes):
     state = seed(ctx)
+    put(ctx._claude_real / ".claude.json", {"mcpServers": {"existing": {}}})
     home = homes.ensure_home(ctx, "a@test")
     os.chmod(home, 0o755)  # deliberately too open (temp test dir): ensure_home must repair it to 0700
+    # Add a new server to the seat config so merge_config has a change to publish to the stock file.
+    config = json.loads((home / ".claude.json").read_text())
+    config["mcpServers"]["new"] = {}
+    put(home / ".claude.json", config)
     homes.ensure_home(ctx, "a@test")
     assert home.stat().st_mode & 0o777 == 0o700
-    for name in (".claude.json", ".acctsw-shared.json", ".acctsw-seeded"):
+    # .acctsw-seeded is no longer created by ensure_home after compliance/5; check the two that are.
+    for name in (".claude.json", ".acctsw-shared.json"):
         assert (home / name).stat().st_mode & 0o777 == 0o600
     switch(ctx, state, "claude", "a@test", sync=False)
     assert (ctx._claude_real / ".claude.json").stat().st_mode & 0o777 == 0o600
-
-
-def test_readd_initializes_home_and_replaces_its_own_profile(ctx, homes):
-    seed(ctx)
-    real = ctx._claude_real / ".claude.json"
-    put(real, {"oauthAccount": {"emailAddress": "a@test", "accountUuid": "new-uuid"}})
-    homes.save(ctx, "a@test", "fresh")
-    home = ctx.claude_home("a@test")
-    assert (home / "projects").is_symlink()
-    assert json.loads((home / ".claude.json").read_text())["oauthAccount"]["accountUuid"] == "new-uuid"
-    assert ctx.claude_cred("a@test").get_live() == "fresh"
-    put(real, {"oauthAccount": {"emailAddress": "a@test", "accountUuid": "newer"}})
-    homes.merge_config(ctx, "a@test")
-    assert json.loads((home / ".claude.json").read_text())["oauthAccount"]["accountUuid"] == "new-uuid"
-    homes.save(ctx, "a@test", "newer token")
-    assert json.loads((home / ".claude.json").read_text())["oauthAccount"]["accountUuid"] == "newer"
 
 
 def test_all_well_known_shared_directories_exist_before_first_child(ctx, homes):
@@ -484,22 +352,6 @@ def test_existing_shared_real_file_waits_for_safe_promotion(ctx, homes):
     homes.ensure_home(ctx, "a@test")
     assert not (home / "new-file").is_symlink()
     assert json.loads((home / "new-file").read_text()) == {"seat": True}
-
-
-def test_premigration_reads_snapshot_and_config_path_defaults_to_explicit(ctx, homes):
-    seed(ctx)
-    assert homes.load(ctx, "a@test") == ctx.snapshot_get("claude", "a@test")
-    assert homes.load(ctx, "missing@test") is None
-    assert homes.config_path(ctx._claude_real) == ctx._claude_real / ".claude.json"
-
-
-def test_missing_identity_is_not_repaired_from_stock_by_an_ordinary_merge(ctx, homes):
-    seed(ctx)
-    home = homes.ensure_home(ctx, "a@test")
-    put(home / ".claude.json", {"theme": "dark"})
-    homes.merge_config(ctx, "a@test")
-    assert "oauthAccount" not in json.loads((home / ".claude.json").read_text())
-    assert homes.load(ctx, "a@test") == ctx.claude_cred("a@test").get_live()
 
 
 def test_default_ensure_does_not_promote_real_files(ctx, homes):
@@ -554,32 +406,11 @@ def test_default_context_uses_the_official_stock_item_and_injected_backend(ctx, 
     assert made.cred["claude"].service == homes.service_name(expected)
 
 
-def test_switch_migrates_a_snapshot_even_without_stock_mirroring(ctx, homes):
+def test_switch_calls_ensure_home_for_claude(ctx, homes):
+    """switch() for a Claude seat calls ensure_home — no credential bytes involved."""
     state = seed(ctx)
     switch(ctx, state, "claude", "a@test", sync=False, mirror=False)
     assert ctx.claude_home("a@test").is_dir()
-    assert ctx.claude_cred("a@test").get_live() == ctx.snapshot_get("claude", "a@test")
-
-
-def test_reconcile_skips_unchanged_stock_before_any_identity_command(ctx, homes, monkeypatch):
-    ctx.cred["claude"].set_live("captured login")
-    state = ctx.load_state()
-    accounts.add(ctx, state, "claude", email="a@test")
-    ctx.claude_cred("a@test").set_live("child rotation")
-    monkeypatch.setattr(identity, "claude_live_identity", lambda *a, **kw:
-                        pytest.fail("unchanged stock item must not be identified again"))
-    assert accounts.reconcile_claude(ctx, state) is None
-    assert ctx.claude_cred("a@test").get_live() == "child rotation"
-    ctx.keychain.delete(ctx.cred["claude"].service, ctx.cred["claude"].account)
-    assert accounts.reconcile_claude(ctx, state) is None
-
-
-def test_empty_identity_blob_cannot_capture_even_if_it_names_a_known_seat(ctx, homes):
-    state = seed(ctx)
-    before = ctx.snapshot_get("claude", "a@test")
-    answer = identity.ClaudeLiveIdentity(None, "a@test")
-    assert accounts.reconcile_claude(ctx, state, live_identity=answer) is None
-    assert ctx.snapshot_get("claude", "a@test") == before
 
 
 def test_raw_keychain_command_addresses_the_exact_official_item(monkeypatch):
@@ -646,31 +477,13 @@ def test_canonical_claude_path_rejects_managed_homes_but_honors_custom_dirs(tmp_
     assert paths._canonical_claude_home() == Path("relative/config")
 
 
-
-
-@pytest.mark.parametrize("answer", [[], None, {"account":{"email":12}},
-                                    {"account":{"email":[]}}, {"account":{"email":""}}])
-def test_profile_requires_an_object_and_a_nonempty_string_email(answer):
-    assert identity.claude_profile_email(make_claude_blob(),
-        get=lambda *a: (200, json.dumps(answer))) is None
-
-
-
-@pytest.mark.parametrize("same", [True, False])
-def test_bridge_does_not_probe_unchanged_stock_after_a_home_refresh(ctx, monkeypatch, same):
-    from acctsw import bridge
-    ctx.cred["claude"].set_live("stock login")
-    state = ctx.load_state()
-    accounts.add(ctx, state, "claude", email="a@test")
-    if not same:
-        ctx.snapshot_set("claude", "a@test", "home rotation")
-    from acctsw import claudesync
-    claudesync.converge(ctx)
-    monkeypatch.setattr(identity, "claude_live_identity", lambda *a, **kw:
-                        pytest.fail("unchanged stock must not stall observer polling"))
-    monkeypatch.setattr(usage, "refresh_live", lambda *a, **kw: {"claude": {"a@test": "cached"}})
-    result = bridge.handle(ctx, {"action": "usage", "tool": "claude"})
-    assert result["ok"], result
+def test_missing_identity_is_not_set_during_merge(ctx, homes):
+    """merge_config does not invent an oauthAccount for a seat that has none in its .claude.json."""
+    seed(ctx)
+    home = homes.ensure_home(ctx, "a@test")
+    put(home / ".claude.json", {"theme": "dark"})
+    homes.merge_config(ctx, "a@test")
+    assert "oauthAccount" not in json.loads((home / ".claude.json").read_text())
 
 
 def test_claude_promotion_does_not_inherit_codex_specific_exclusions(ctx, homes):
@@ -687,36 +500,3 @@ def test_claude_promotion_does_not_inherit_codex_specific_exclusions(ctx, homes)
 def test_default_stock_path_has_no_explicit_config_value(ctx):
     ctx.claude_config_explicit = False
     assert ctx._claude_config_value is None
-
-
-def test_nested_context_retains_the_original_stock_path_string(ctx, homes, monkeypatch):
-    from acctsw import context, paths
-    monkeypatch.setattr(context, "SecurityKeychain", lambda: ctx.keychain)
-    monkeypatch.setattr(context, "which_tool", lambda _: None)
-    monkeypatch.setattr(paths, "CLAUDE_CONFIG_DIR", ctx.claude_real)
-    original = str(ctx.claude_real) + "/"
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(ctx.claude_home("a@test")))
-    monkeypatch.setenv("ACCTSW_CLAUDE_SHARED_EXPLICIT", "1")
-    monkeypatch.setenv("ACCTSW_CLAUDE_STOCK_CONFIG", original)
-    monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
-    nested = context.Context.default()
-    assert nested._claude_config_value == original
-    assert nested.cred["claude"].service == homes.service_name(original)
-
-
-def test_exported_mcp_and_project_config_uses_private_file_permissions(ctx, homes):
-    seed(ctx)
-    home = homes.ensure_home(ctx, "a@test")
-    config = json.loads((home / ".claude.json").read_text())
-    config["mcpServers"] = {"new": {"command": "run"}}
-    put(home / ".claude.json", config)
-    homes.merge_config(ctx, "a@test")
-    assert (ctx._claude_real / ".claude.json").stat().st_mode & 0o777 == 0o600
-
-
-def test_premigration_usage_uses_its_named_snapshot_instead_of_unrelated_stock(ctx):
-    state = seed(ctx)
-    ctx.cred["claude"].set_live("other account's tokens")
-    expected = ctx.snapshot_get("claude", "a@test")
-    assert usage._seat_blob(ctx, state, "claude", "a@test") == expected
-    assert usage._detached_blob(ctx, state, "claude", "a@test", active=True) == expected

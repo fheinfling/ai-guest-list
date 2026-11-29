@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 
-from . import accounts, claudehome, identity
+from . import accounts, claudehome
 from .context import Context
 from .credlocations import CodexCredLocation, codex_jwt_email
 from .errors import AcctswError, CannotIdentify, NoLiveCreds
