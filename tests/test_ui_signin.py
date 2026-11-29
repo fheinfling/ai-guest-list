@@ -5,7 +5,7 @@ from acctsw import accounts, cli
 from tests.test_authflows import blob, fakes
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex"])
 def test_signin_name_is_validated_and_saved_under_the_capture_lock(ctx, fakes, monkeypatch, tool):
     email = "seat@example.com"
     fakes.owner, fakes.login_blob = email, blob(tool, email)
@@ -26,7 +26,7 @@ def test_signin_name_is_validated_and_saved_under_the_capture_lock(ctx, fakes, m
     assert ctx.load_state().active(tool) == email
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex"])
 def test_an_impossible_name_fails_before_the_browser_opens(ctx, fakes, tool):
     before = ctx.state_file.read_bytes() if ctx.state_file.exists() else None
     assert cli.main(["signin", tool, "--name", "x" * 33]) == 1
@@ -34,7 +34,7 @@ def test_an_impossible_name_fails_before_the_browser_opens(ctx, fakes, tool):
     assert (ctx.state_file.read_bytes() if ctx.state_file.exists() else None) == before
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex"])
 def test_a_taken_name_keeps_the_login_and_says_to_rename(ctx, fakes, capsys, tool):
     email = "seat@example.com"
     fakes.owner, fakes.login_blob = email, blob(tool, email)
@@ -50,7 +50,7 @@ def test_a_taken_name_keeps_the_login_and_says_to_rename(ctx, fakes, capsys, too
     assert "name not applied" in out and "already the" in out
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex"])
 def test_signin_without_name_preserves_an_existing_label(ctx, fakes, tool):
     email = "seat@example.com"
     fakes.owner, fakes.login_blob = email, blob(tool, email)

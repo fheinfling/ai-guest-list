@@ -788,6 +788,10 @@ if objc is not None and not (__name__ == "__main__" and "--check-app" in sys.arg
 
         @objc.python_method
         def _credDigest(self, tool):
+            # Claude seats use per-home credential items; there is no stock Keychain item to
+            # baseline against. Return None so the sign-in guard is skipped for Claude (step 4).
+            if tool == "claude":
+                return None
             import hashlib
             blob = self.ctx.cred[tool].get_live()
             return hashlib.sha256(blob.encode()).hexdigest() if blob else None
@@ -856,7 +860,10 @@ if objc is not None and not (__name__ == "__main__" and "--check-app" in sys.arg
             try:
                 if msg.get("action") == "snapshot":
                     base = self._login_baseline.get(tool)   # (op, digest)
-                    if base is not None and self._credDigest(tool) == base[1]:
+                    # Claude has no stock Keychain item to baseline against (step 4); skip the
+                    # unchanged-creds guard. For Codex, _credDigest returns a real hash or None.
+                    if (tool != "claude" and base is not None
+                            and self._credDigest(tool) == base[1]):
                         # Live creds are unchanged since the login launched → the browser sign-in
                         # isn't finished. Snapshotting now would just re-add the OUTGOING seat.
                         result = {"ok": False, "add_op": True, "tool": tool,

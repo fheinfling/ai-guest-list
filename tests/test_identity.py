@@ -1,4 +1,4 @@
-"""Identity resolution tests — Codex via JWT, Claude via an injected profile transport."""
+"""Identity resolution tests — Codex via JWT."""
 import pytest
 
 from acctsw.identity import claude_profile_email, live_email
@@ -28,22 +28,7 @@ def test_codex_jwt_email_rejects_valid_json_with_a_wrong_shape(blob):
     assert codex_jwt_email(blob) is None
 
 
-def test_claude_profile_email_parses_json():
-    get = lambda *_args: (200, '{"account": {"email": "c@x.com"}}')
-    assert claude_profile_email(make_claude_blob(), get=get) == "c@x.com"
-
-
-def test_claude_profile_email_logged_out():
-    assert claude_profile_email(make_claude_blob(), get=lambda *_: (401, "")) is None
-
-
-def test_claude_profile_email_no_binary(monkeypatch):
-    from acctsw import usage
-    monkeypatch.setattr(usage.shutil, "which", lambda _: None)
-    usage._claude_user_agent_for_exe.cache_clear()
-    assert claude_profile_email(make_claude_blob(), get=lambda *_:
-                                (200, '{"account": {"email": "c@x.com"}}')) == "c@x.com"
-
-
-def test_claude_profile_email_bad_json():
-    assert claude_profile_email(make_claude_blob(), get=lambda *_: (200, "not json")) is None
+def test_claude_profile_email_stub_always_returns_none():
+    """claude_profile_email is stubbed in step 4; it must always return None."""
+    assert claude_profile_email(make_claude_blob()) is None
+    assert claude_profile_email(make_claude_blob(), get=lambda *_: (200, '{"account":{"email":"c@x.com"}}')) is None

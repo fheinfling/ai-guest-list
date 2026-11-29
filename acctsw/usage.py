@@ -152,9 +152,7 @@ def _default_get(url: str, headers: dict, timeout: float) -> tuple[int, str]:
     req = urllib.request.Request(url, headers=headers, method="GET")
     redirects = _TrackRedirects()
     try:
-        # A profile probe must never forward the bearer token to a redirect target.
-        open_request = urllib.request.build_opener(
-            _NoRedirect() if url == P.CLAUDE_PROFILE_URL else redirects).open
+        open_request = urllib.request.build_opener(redirects).open
         with open_request(req, timeout=timeout) as resp:
             return HttpReply(resp.status, resp.read().decode("utf-8", "replace"), resp.headers)
     except urllib.error.HTTPError as e:

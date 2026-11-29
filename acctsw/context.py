@@ -188,8 +188,43 @@ class Context:
         return self.claude_config_value if self.claude_config_value is not None else str(self._claude_real)
 
     def claude_home(self, email: str) -> Path:
+        """Return the CLAUDE_CONFIG_DIR for a Claude seat.
+
+        New seats have a random 8-hex ``seat["home"]`` id recorded in state; the mapping is
+        cached by state file mtime so repeated calls within one poll don't re-read state.json.
+        Legacy seats without a ``home`` field fall back to the hash-based path.
+        """
         from . import claudehome
-        return claudehome.home_dir(email, self.data_dir / "clh")
+        clh_root = self.data_dir / "clh"
+
+        # Read the state mapping, cached by the state file's mtime so it stays fresh.
+        cache_key = "_claude_home_cache"
+        try:
+            mtime = self.state_file.stat().st_mtime_ns
+        except OSError:
+            mtime = None
+
+        cached = self.__dict__.get(cache_key)
+        if cached is None or cached[0] != mtime:
+            # Rebuild the email→home_id mapping from state.
+            mapping: dict[str, str | None] = {}
+            try:
+                from .state import State
+                state = State.load(self.state_file)
+                for em, seat in state.accounts("claude").items():
+                    mapping[em] = seat.get("home")
+            except Exception:
+                mapping = {}
+            self.__dict__[cache_key] = (mtime, mapping)
+        else:
+            mapping = cached[1]
+
+        home_id = mapping.get(email)
+        if home_id:
+            return claudehome.home_path(home_id, clh_root)
+
+        # Legacy seat (home is None or email not in state): use hash-based path.
+        return claudehome.home_dir(email, clh_root)
 
     def claude_cred(self, email: str) -> ClaudeCredLocation:
         from .claudehome import service_name

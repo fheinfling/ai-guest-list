@@ -249,9 +249,9 @@ def test_reconcile_codex_ignores_unknown_identity(ctx):
     assert ctx.load_state().active("codex") == "a@x.com"          # unchanged
 
 
-def test_reconcile_claude_captures_and_adopts_out_of_band_login(ctx, monkeypatch):
-    """Claude blobs carry no email: profile identity must route fresh Keychain bytes to the
-    matching known seat instead of leaving state on the old account."""
+def test_reconcile_claude_is_now_a_noop(ctx, monkeypatch):
+    """reconcile_claude is stubbed in step 4: Claude seats use per-home credential items.
+    It always returns None regardless of the live Keychain bytes."""
     ctx.cred["claude"].set_live(make_claude_blob("max"))
     acct.add(ctx, ctx.load_state(), "claude", email="a@x.com")
     ctx.cred["claude"].set_live(make_claude_blob("pro"))
@@ -261,11 +261,10 @@ def test_reconcile_claude_captures_and_adopts_out_of_band_login(ctx, monkeypatch
     state.save()
     monkeypatch.setattr(acct.identity, "claude_profile_email", lambda *_args, **_kwargs: "b@x.com")
 
-    assert acct.reconcile_claude(ctx, state) == "b@x.com"
+    assert acct.reconcile_claude(ctx, state) is None
+    # active is unchanged (reconcile_claude no longer switches)
     loaded = ctx.load_state()
-    assert loaded.active("claude") == "b@x.com"
-    stored = json.loads(ctx.snapshot_get("claude", "b@x.com"))
-    assert stored["claudeAiOauth"]["subscriptionType"] == "pro"
+    assert loaded.active("claude") == "a@x.com"
 
 
 def test_forbidden_non_active_seat_needs_login_but_401_does_not(ctx):

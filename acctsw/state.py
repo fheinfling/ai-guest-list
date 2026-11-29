@@ -234,6 +234,7 @@ class State:
                 "limit_source": None,   # "usage" (proactive) | "reactive" (caught mid-session)
                                         # | "hard" (tool-side billing banner; never cleared early)
                 "usage": None,
+                "home": None,           # random 8-hex id under clh/; backfilled on load for legacy seats
             }
             accts[email] = seat
         else:

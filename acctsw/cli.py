@@ -198,15 +198,11 @@ def _cmd_keys(ctx: Context, ns) -> int:
 
 def _cmd_add(ctx: Context, ns) -> int:
     if ns.tool == "claude":
-        from .identity import claude_live_identity
-        resolved = claude_live_identity(ctx)  # HTTP before the store lock; --email is no proof.
-        if not resolved.blob:
-            raise NoLiveCreds("no live claude credentials — run `acctsw signin claude`")
-        if not resolved.email:
-            raise CannotIdentify("could not determine the account email for claude")
-        with ctx.locked():
-            seat = acct.add(ctx, ctx.load_state(), ns.tool, name=ns.name,
-                            email=resolved.email, blob=resolved.blob)
+        # A Claude seat is only ever added by signing in inside its own folder; an existing
+        # login elsewhere is never imported (its token would have to be read and copied).
+        from . import claudeseat
+        print("adding a Claude seat means signing in to it — opening the sign-in…")
+        return claudeseat.signin(ctx, name=ns.name)
     else:
         seat = acct.add(ctx, ctx.load_state(), ns.tool, name=ns.name, email=ns.email)
     print(f"✓ seat saved — {ns.tool}:{seat['email']} (now on the floor)")

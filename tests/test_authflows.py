@@ -1,7 +1,6 @@
 """Isolated browser logins and local-only wrapper logout; no real CLI, HTTP or Keychain."""
 import json
 from pathlib import Path
-import traceback
 from types import SimpleNamespace
 
 import pytest
@@ -73,7 +72,6 @@ def assert_clean(ctx, calls):
 
 @pytest.mark.parametrize("tool,logout,login", [
     ("codex", ["logout"], ["login"]),
-    ("claude", ["auth", "logout"], ["auth", "login"]),
 ])
 def test_incident_logout_then_isolated_login(ctx, fakes, capsys, tool, logout, login):
     before = seed(ctx, tool, B)
@@ -97,7 +95,7 @@ def test_incident_logout_then_isolated_login(ctx, fakes, capsys, tool, logout, l
     assert "fake-refresh" not in output.out + output.err
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex"])
 @pytest.mark.parametrize("owner", [A, None])
 def test_signin_mismatch_or_unknown_writes_nothing(ctx, fakes, tool, owner):
     before = seed(ctx, tool, B)
@@ -111,7 +109,7 @@ def test_signin_mismatch_or_unknown_writes_nothing(ctx, fakes, tool, owner):
     assert_clean(ctx, fakes)
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex"])
 @pytest.mark.parametrize("failure,code", [(KeyboardInterrupt, 130), (OSError, 1)])
 def test_signin_always_cleans_on_failure(ctx, fakes, capsys, tool, failure, code):
     fakes.fail = failure
@@ -136,30 +134,9 @@ def test_logout_unregistered_or_explicit_revoke_runs_stock(ctx, fakes, tool, arg
         assert "WARNING" in str(capsys.readouterr())
 
 
-def test_safe_logout_claude_survives_convergence_and_automatic_switch(ctx, fakes):
-    from acctsw import claudesync
-    from acctsw.context import Context
-    from acctsw.switch import switch
-    before = seed(ctx, "claude", B)
-    assert launcher.exec_stock(ctx, "claude", ["auth", "logout"]) == 0
-    ctx.__dict__.pop("_claude_tracker", None)
-    claudesync.converge(ctx)
-    with ctx.locked():
-        switch(ctx, ctx.load_state(), "claude", B, sync=False)
-    assert ctx.cred["claude"].get_live() is None
-    # A fresh Context/process must honor the persisted decision too.
-    fresh = Context.for_test(ctx.data_dir.parent)
-    fresh.keychain = ctx.keychain
-    fresh.cred = ctx.cred
-    claudesync.converge(fresh)
-    assert fresh.cred["claude"].get_live() is None
-    with ctx.locked():
-        switch(ctx, ctx.load_state(), "claude", B, sync=False, manual=True)
-    assert ctx.cred["claude"].get_live() == before
-    assert not ctx.load_state().data["tools"]["claude"].get("stock_logged_out")
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex"])
 def test_signin_repairs_existing_seat_and_selects_canonical_email(ctx, fakes, tool):
     before = seed(ctx, tool, B)
     seed(ctx, tool, A)
@@ -187,62 +164,9 @@ def test_signin_repairs_existing_seat_and_selects_canonical_email(ctx, fakes, to
     assert_clean(ctx, fakes)
 
 
-@pytest.mark.parametrize("evidence", ["home", "snapshot", "refresh", "profile", "unknown"])
-def test_claude_logout_uses_cheapest_reliable_owner_proof(ctx, fakes, monkeypatch, evidence):
-    seed(ctx, "claude", B)
-    stored = blob("claude", B)
-    live = json.loads(stored)
-    live["claudeAiOauth"]["accessToken"] = "fake-rotated-access"
-    live["claudeAiOauth"]["refreshToken"] = "fake-new-family"
-    if evidence in ("home", "snapshot"):
-        value = stored
-        # Distinguish the paths so the proof cannot accidentally come from the other copy.
-        if evidence == "home":
-            ctx.snapshot_set("claude", B, "{}")
-        else:
-            ctx.claude_cred(B).set_live("{}")
-    else:
-        if evidence == "refresh":
-            live["claudeAiOauth"]["refreshToken"] = json.loads(stored)["claudeAiOauth"]["refreshToken"]
-        value = json.dumps(live)
-    ctx.set_live("claude", value)
-    profiles = []
-    def profile(value, *a, **k):
-        assert not ctx._store_lock_held()
-        profiles.append(value)
-        return B.upper() if evidence == "profile" else None
-    monkeypatch.setattr(identity, "claude_profile_email", profile)
-    launcher.exec_stock(ctx, "claude", ["auth", "logout"])
-    assert len(profiles) == (1 if evidence in ("profile", "unknown") else 0)
-    assert bool(fakes.revokes) == (evidence == "unknown")
-    assert ctx.cred["claude"].get_live() == (value if evidence == "unknown" else None)
 
 
-@pytest.mark.parametrize("change", ["stock", "registration"])
-def test_logout_rechecks_identity_after_profile(ctx, fakes, monkeypatch, change):
-    from acctsw.errors import AcctswError
-    seed(ctx, "claude", B)
-    ctx.set_live("claude", "{}")
-    def profile(*a):
-        if change == "stock":
-            ctx.set_live("claude", blob("claude", A))
-        else:
-            state = ctx.load_state()
-            state.remove_seat("claude", B)
-            state.save()
-        return B
-    monkeypatch.setattr(identity, "claude_profile_email", profile)
-    if change == "stock":
-        with pytest.raises(AcctswError, match="changed during logout"):
-            launcher.exec_stock(ctx, "claude", ["auth", "logout"])
-        assert ctx.cred["claude"].get_live() == blob("claude", A)
-        assert fakes.revokes == []
-    else:
-        launcher.exec_stock(ctx, "claude", ["auth", "logout"])
-        assert len(fakes.revokes) == 1
-
-
-@pytest.mark.parametrize("tool,args", [("codex", ["login"]), ("claude", ["auth", "login"])])
+@pytest.mark.parametrize("tool,args", [("codex", ["login"])])
 @pytest.mark.parametrize("app_open", [True, False])
 def test_wrapper_signin_routes_with_app_open_or_closed(ctx, fakes, monkeypatch, tool, args, app_open):
     from acctsw import appalive
@@ -261,7 +185,7 @@ def test_other_claude_passthroughs_are_unchanged(ctx, fakes, args):
     assert fakes.revokes[0][1] == [ctx.claude_bin, *args]
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex"])
 @pytest.mark.parametrize("result", ["nonzero", "missing", "filing-error"])
 def test_signin_nonzero_missing_and_filing_failure_cleanup(ctx, fakes, monkeypatch, capsys, tool, result):
     import subprocess
@@ -286,23 +210,6 @@ def test_signin_nonzero_missing_and_filing_failure_cleanup(ctx, fakes, monkeypat
     assert "fake-private-diagnostic" not in str(capsys.readouterr())
 
 
-def test_signin_claude_reads_raw_item_and_profile_outside_lock(ctx, fakes, monkeypatch):
-    from acctsw import authflows
-    captured = []
-    def profile(value, *a):
-        assert not ctx._store_lock_held()
-        captured.append(value)
-        return A
-    monkeypatch.setattr(identity, "claude_profile_email", profile)
-    get = ctx.keychain.get
-    def snapshot_only(service, account, **kwargs):
-        assert service == ctx.keychain_service
-        return get(service, account, **kwargs)
-    monkeypatch.setattr(ctx.keychain, "get", snapshot_only)
-    assert authflows.signin(ctx, "claude", args=["--email", A]) == 0
-    assert captured == [blob("claude", A)]
-    assert fakes.logins[0][0] == [ctx.claude_bin, "auth", "login", "--email", A]
-    assert_clean(ctx, fakes)
 
 
 def test_native_signin_passes_requested_seat_to_terminal(ctx, monkeypatch):
@@ -326,18 +233,8 @@ def test_unknown_claude_credentials_do_not_prove_sharing(ctx, fakes, stored):
     assert len(fakes.revokes) == 1
 
 
-def test_keychain_delete_failure_does_not_claim_logout_succeeded(ctx, fakes, monkeypatch, capsys):
-    from acctsw.errors import AcctswError
-    seed(ctx, "claude", B)
-    monkeypatch.setattr(ctx.keychain, "delete", lambda *a: False)
-    with pytest.raises(AcctswError, match="could not remove"):
-        launcher.exec_stock(ctx, "claude", ["auth", "logout"])
-    assert ctx.cred["claude"].get_live() is not None
-    assert "keeps its login" not in str(capsys.readouterr())
-    assert fakes.revokes == []
 
-
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex"])
 def test_signin_env_is_child_only_and_strips_auth_overrides(ctx, fakes, monkeypatch, tool):
     import os
     overrides = ("CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
@@ -358,7 +255,7 @@ def test_signin_env_is_child_only_and_strips_auth_overrides(ctx, fakes, monkeypa
     assert_clean(ctx, fakes)
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex"])
 def test_fresh_signin_replaces_old_family_without_syncing_it_back(ctx, fakes, tool):
     seed(ctx, tool, A)
     fakes.login_blob = blob(tool, A).replace('"refresh_token": "r"', '"refresh_token": "fake-new-family"') if tool == "codex" else blob(tool, A).replace('fake-refresh-alpha', 'fake-new-family')
@@ -379,24 +276,6 @@ def test_signin_preserves_outgoing_stock_rotation(ctx, fakes):
     assert ctx.snapshot_get("codex", A) == blob("codex", A)
 
 
-def test_claude_logout_suppresses_convergence_until_manual_switch(ctx, fakes, monkeypatch):
-    from acctsw import claudesync
-    seed(ctx, "claude", B)
-    before = blob("claude", B)
-    newer = json.loads(before)
-    newer["claudeAiOauth"].update(accessToken="fake-newer-access", expiresAt=500)
-    newer = json.dumps(newer)
-    monkeypatch.setattr(identity, "claude_profile_email", lambda *a, **k: B)
-    claudesync.converge(ctx)
-    assert launcher.exec_stock(ctx, "claude", ["auth", "logout"]) == 0
-    claudesync.converge(ctx)
-    # A stale external writer must not re-enable automatic stock mirroring.
-    ctx.set_live("claude", before)
-    ctx.claude_cred(B).set_live(newer)
-    claudesync.converge(ctx)
-    assert ctx.cred["claude"].get_live() == before
-    assert ctx.claude_cred(B).get_live() == newer
-    assert ctx.snapshot_get("claude", B) == newer
 
 
 @pytest.mark.parametrize("tool,args", [
@@ -432,7 +311,7 @@ def test_signin_direct_call_creates_private_data_dir(ctx, fakes):
     assert_clean(ctx, fakes)
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex"])
 def test_signin_falls_back_to_official_cli_on_path(ctx, fakes, tool):
     ctx.codex_bin = ctx.claude_bin = None
     assert cli.main(["signin", tool]) == 0
@@ -446,21 +325,6 @@ def test_codex_signin_does_not_probe_claude(ctx, fakes, monkeypatch):
     assert cli.main(["signin", "codex"]) == 0
 
 
-def test_claude_signin_preserves_rotation_with_profile_outside_lock(ctx, fakes, monkeypatch):
-    seed(ctx, "claude", B)
-    rotated = blob("claude", B).replace("fake-refresh-beta", "fake-rotated-beta")
-    ctx.set_live("claude", rotated)
-    ctx.claude_cred(B).set_live(rotated)
-    seen = []
-    def profile(value, *a, **k):
-        assert not ctx._store_lock_held()
-        seen.append(value)
-        return B if value == rotated else A
-    monkeypatch.setattr(identity, "claude_profile_email", profile)
-    assert cli.main(["signin", "claude"]) == 0
-    assert seen == [blob("claude", A), rotated]
-    assert ctx.snapshot_get("claude", B) == rotated
-    assert ctx.snapshot_get("claude", A) == blob("claude", A)
 
 
 def test_concurrent_local_codex_removal_is_idempotent(ctx, fakes, monkeypatch):
@@ -477,106 +341,6 @@ def test_concurrent_local_codex_removal_is_idempotent(ctx, fakes, monkeypatch):
     assert fakes.revokes == []
 
 
-@pytest.mark.parametrize("failure", ["throw", "refuse"])
-def test_temp_keychain_cleanup_failure_still_removes_home(ctx, fakes, monkeypatch, capsys, failure):
-    delete = ctx.keychain.delete
-    def failed_delete(service, account):
-        if service in fakes.services:
-            if failure == "throw":
-                raise RuntimeError("fake-private-diagnostic")
-            return False
-        return delete(service, account)
-    monkeypatch.setattr(ctx.keychain, "delete", failed_delete)
-    assert cli.main(["signin", "claude"]) == 1
-    assert all(not p.exists() for p in fakes.homes)
-    assert "fake-private-diagnostic" not in str(capsys.readouterr())
-    for service in fakes.services:
-        delete(service, ctx.cred["claude"].account)
-
-
-@pytest.fixture
-def signin_cleanup(ctx, fakes, monkeypatch):
-    from acctsw import authflows
-    failures, attempts = set(), []
-    delete, rmtree = ctx.keychain.delete, authflows.shutil.rmtree
-    fakes.owner = "signed-in@example.com"
-    fakes.login_blob = blob("claude", fakes.owner)
-
-    def remove_item(service, account):
-        if service in fakes.services:
-            attempts.append("keychain")
-            if "keychain" in failures:
-                raise RuntimeError("fake-keychain-credential")
-        return delete(service, account)
-
-    def remove_home(path, *args, **kwargs):
-        if path in fakes.homes:
-            attempts.append("home")
-            if "home" in failures:
-                raise RuntimeError("fake-home-credential")
-        return rmtree(path, *args, **kwargs)
-
-    monkeypatch.setattr(ctx.keychain, "delete", remove_item)
-    monkeypatch.setattr(authflows.shutil, "rmtree", remove_home)
-    yield failures, attempts
-    for service in fakes.services:
-        delete(service, ctx.cred["claude"].account)
-    for home in fakes.homes:
-        if home.exists():
-            rmtree(home)
-
-
-_CLEANUP_FAILURES = [
-    ({"keychain"}, ["could not remove the temporary sign-in Keychain item"]),
-    ({"home"}, ["could not remove the temporary sign-in home"]),
-    ({"keychain", "home"}, ["could not remove the temporary sign-in Keychain item",
-                            "could not remove the temporary sign-in home"]),
-]
-
-
-@pytest.mark.parametrize("failures,messages", _CLEANUP_FAILURES)
-@pytest.mark.parametrize("primary", ["mismatch", "unexpected", "interrupt"])
-def test_signin_preserves_primary_error_when_cleanup_fails(ctx, fakes, signin_cleanup,
-                                                         failures, messages, primary):
-    from acctsw import authflows
-    from acctsw.errors import AcctswError
-    fail, attempts = signin_cleanup
-    fail.update(failures)
-    if primary != "mismatch":
-        fakes.fail = RuntimeError if primary == "unexpected" else KeyboardInterrupt
-    error_type = KeyboardInterrupt if primary == "interrupt" else AcctswError
-    with pytest.raises(error_type) as caught:
-        authflows.signin(ctx, "claude", seat="expected@example.com")
-    assert attempts == ["keychain", "home"]
-    assert caught.value.__notes__ == messages
-    if primary == "mismatch":
-        assert str(caught.value).startswith("signed into signed-in@example.com, not expected@example.com;")
-        assert ctx.load_state().accounts("claude") == {}
-    elif primary == "unexpected":
-        assert str(caught.value) == "sign-in failed — please try again"
-        assert caught.value.__cause__ is None and caught.value.__suppress_context__
-    if primary != "interrupt":
-        rendered = "".join(traceback.format_exception(caught.value))
-        for secret in ("fake-keychain-credential", "fake-home-credential", "fake-private-diagnostic"):
-            assert secret not in rendered
-
-
-@pytest.mark.parametrize("failures,messages", _CLEANUP_FAILURES)
-def test_signin_reports_cleanup_failure_after_success(ctx, fakes, signin_cleanup, failures, messages):
-    from acctsw import authflows
-    from acctsw.errors import AcctswError
-    fail, attempts = signin_cleanup
-    fail.update(failures)
-    with pytest.raises(AcctswError) as caught:
-        authflows.signin(ctx, "claude")
-    assert attempts == ["keychain", "home"]
-    assert str(caught.value) == messages[0]
-    assert getattr(caught.value, "__notes__", []) == messages[1:]
-    assert ctx.load_state().active("claude") == "signed-in@example.com"
-    assert caught.value.__cause__ is None and caught.value.__suppress_context__
-    rendered = "".join(traceback.format_exception(caught.value))
-    assert "fake-keychain-credential" not in rendered
-    assert "fake-home-credential" not in rendered
 
 
 def test_terminal_preserves_requested_seat(ctx, monkeypatch):

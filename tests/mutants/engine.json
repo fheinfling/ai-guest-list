@@ -295,8 +295,8 @@
 
   {"label": "bridge: unreadable Claude preflight aborts the other seats",
    "file": "acctsw/bridge.py",
-   "old": "                except usage_mod.UNREADABLE:\n                    # Locked/denied is unknown;",
-   "new": "                except ZeroDivisionError:\n                    # Locked/denied is unknown;",
+   "old": "                except usage_mod.UNREADABLE:\n                    if active_claude:",
+   "new": "                except ZeroDivisionError:\n                    if active_claude:",
    "test": ["tests/test_bridge.py::test_unreadable_claude_item_does_not_block_usage_or_codex_handoff"]},
 
   {"label": "bridge: unreadable handoff receipt aborts the request",

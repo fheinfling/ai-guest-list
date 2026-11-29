@@ -34,6 +34,7 @@ from __future__ import annotations
 from .util import email_key
 
 import hashlib
+import secrets
 from contextlib import contextmanager
 from datetime import timedelta
 import json
@@ -86,6 +87,16 @@ def service_name(config_dir: str | None = None) -> str:
     suffix = ("-" + hashlib.sha256(unicodedata.normalize("NFC", config_dir).encode("utf-8"))
               .hexdigest()[:8]) if config_dir else ""
     return "Claude Code-credentials" + suffix
+
+
+def new_home_id() -> str:
+    """Generate a random 8-hex home id for a new Claude seat."""
+    return secrets.token_hex(4)
+
+
+def home_path(home_id: str, clh_root: Path) -> Path:
+    """Absolute path for a seat home given its random id and the clh root."""
+    return Path(clh_root) / home_id
 
 
 def home_dir(email: str, root: Path) -> Path:
@@ -213,9 +224,14 @@ def _merge(base: dict, local: dict, current: dict) -> tuple[dict, bool]:
     return result, conflict
 
 
-def merge_config(ctx, email: str, *, capture: bool = False) -> None:
-    """Caller holds the store lock; defer on Claude lock contention without advancing baseline."""
-    home = ctx.claude_home(email)
+def merge_config(ctx, email: str, *, capture: bool = False, home: Path | None = None) -> None:
+    """Caller holds the store lock; defer on Claude lock contention without advancing baseline.
+
+    Pass ``home`` explicitly when the seat has not yet been written to state (e.g. during
+    claudeseat.signin, before the state write), to avoid the chicken-and-egg where
+    ctx.claude_home(email) cannot resolve the new seat's random id yet.
+    """
+    home = home if home is not None else ctx.claude_home(email)
     path, baseline = home / ".claude.json", home / ".acctsw-shared.json"
     source = config_path(ctx._claude_real, explicit=ctx.claude_config_explicit)
     local, base = _read(path), _read(baseline)

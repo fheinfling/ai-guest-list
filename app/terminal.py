@@ -23,7 +23,6 @@ import subprocess
 import tempfile
 
 from acctsw import TOOLS
-from acctsw import identity as identity_mod
 from acctsw.context import Context
 from acctsw.switch import sync_back
 
@@ -121,10 +120,10 @@ def prepare_then_login(ctx: Context, tool: str, command: str | None = None, *,
         raise ValueError(f"unknown tool: {tool}")
     if command is None:
         command = resolve_login_command(ctx, tool, seat=seat, name=name)
-    live_identity = identity_mod.claude_live_identity(ctx) if tool == "claude" else None
     with ctx.locked():
         state = ctx.load_state()
-        sync_back(ctx, state, tool, live_identity=live_identity)
+        # Claude sync_back returns False immediately (step 4); no live_identity needed.
+        sync_back(ctx, state, tool)
     if command:
         open_in_terminal(command)
 

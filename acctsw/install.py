@@ -23,7 +23,7 @@ from . import TOOLS, __version__
 from . import accounts as acct
 from . import engine as engine_mod
 from .context import Context
-from .identity import claude_profile_email, live_email
+from .identity import live_email
 from .switch import sync_back
 from .util import atomic_write_text, now, iso, read_text, read_text_lossless, sha256_text, write_json
 
@@ -156,8 +156,7 @@ def _entry_from(ctx: Context, tool: str, blob: str) -> dict:
     """Build a manifest entry (records the original account email so uninstall can find the
     freshest copy of that identity rather than blindly restoring the frozen token)."""
     email = ctx.cred[tool].email_of(blob)
-    if not email and tool == "claude":
-        email = claude_profile_email(blob, ctx.claude_bin)
+    # Claude identity is now resolved via claudeauth.status (step 4+); no profile call.
     return {"present": True, "sha256": sha256_text(blob), "captured_at": iso(now()), "email": email}
 
 
@@ -218,8 +217,13 @@ def install(ctx: Context, *, dry_run: bool = False, register: bool = True,
             blob = ctx.cred[tool].get_live()
             if not blob:
                 continue
-            email = (claude_profile_email(blob, ctx.claude_bin) if tool == "claude"
-                     else live_email(ctx, tool))
+            if tool == "claude":
+                # Claude seats are added via browser sign-in only (step 4+): identity comes from
+                # claudeauth.status, not the profile endpoint. Skip auto-register and hint.
+                plan.actions.append(
+                    f"skip register {tool}: run `acctsw signin claude` to add your Claude seat")
+                continue
+            email = live_email(ctx, tool)
             if not email:
                 plan.actions.append(f"skip register {tool}: could not identify email")
                 continue

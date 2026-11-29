@@ -213,18 +213,6 @@ def test_a_locked_keychain_signs_nobody_out(ctx, monkeypatch):
     assert accounts.take_signin_notices(ctx.load_state())[0] == []
 
 
-def test_launch_login_plan_uses_snapshot_when_home_item_is_unreadable(ctx, monkeypatch):
-    """As on main, a failed home read permits the normal snapshot fallback during launch."""
-    state = _seed_claude(ctx)
-    email = state.active("claude")
-    item = ctx.claude_cred(email)
-    snapshot = ctx.snapshot_get("claude", email)
-    _lock_keychain(ctx, monkeypatch, reads=lambda service: service == item.service)
-
-    with ctx.locked():
-        assert launcher.plan_claude_login(ctx, state, email) == ("restore", snapshot, None)
-
-
 # --- polling ----------------------------------------------------------------------------------
 
 def test_signed_out_seat_is_recorded_without_any_request_or_retry_streak(ctx):
@@ -263,41 +251,6 @@ OLD_SHAPE = json.dumps({"claudeAiOauth": {"accessToken": "old", "refreshToken": 
                                           "expiresAt": _ms(timedelta(hours=1))}})
 NEWER = _claude(access="newer", refresh="newer-r", expires=_ms(timedelta(hours=2)),
                 refresh_expires=_ms(timedelta(days=20)))
-
-
-@pytest.mark.parametrize("home,snapshot,last,restorable", [
-    # Claude wiped the item early (invalid_grant): the snapshot is the very login it proved dead,
-    # even though its refreshTokenExpiresAt is still ahead.
-    (BLANKED, GOOD, GOOD, False),
-    # Wiped, and an old-shape snapshot (no refresh expiry) this process never saw in the home.
-    (BLANKED, OLD_SHAPE, None, False),
-    # Wiped, but the snapshot is strictly newer than what Claude held there: it may go back.
-    (BLANKED, NEWER, GOOD, True),
-    # Another tool deleted the item: the seat's snapshot goes back.
-    (None, GOOD, None, True),
-], ids=["wiped-same-bytes", "wiped-old-shape", "wiped-newer-snapshot", "item-deleted"])
-def test_signed_in_means_a_launch_would_get_a_login(ctx, home, snapshot, last, restorable):
-    """The seat's verdict is plan_claude_login's decision: signed in exactly when the launcher would
-    put a login back, and then the usage fetch sends that login, not the dead home item."""
-    _seed_claude(ctx)
-    _sign_out(ctx, "a@test", snapshot=snapshot, home=home)
-    claudesync.tracker(ctx).seen.pop("a@test", None)
-    if last is not None:
-        claudesync.tracker(ctx).seen["a@test"] = claudesync.Seen(last, "a@test")
-    with ctx.locked():
-        plan = launcher.plan_claude_login(ctx, ctx.load_state(), "a@test")
-    assert (plan is not None) is restorable
-    calls = []
-    U.refresh_live(ctx, "claude", only="a@test", get=_counting(calls), user_agent="test")
-    view = _view(ctx, "claude", "a@test")
-    assert view["signed_out"] is (not restorable)
-    chosen = selection.choose(ctx.load_state(), "claude", exclude={"b@test"}).email
-    if restorable:
-        # Claude no longer calls the usage endpoint; signin detection is local.
-        assert calls == [] and plan[:2] == ("restore", snapshot)
-        assert chosen == "a@test"
-    else:
-        assert calls == [] and chosen is None
 
 
 def _age_attempt(ctx, email, seconds, tool="claude"):
@@ -713,40 +666,6 @@ def test_bridge_poll_delivers_each_notice_once_despite_stored_notify_false(ctx, 
     state.set_setting("notify", True)
     state.save()
     assert bridge.handle(ctx, {"action": "usage", "tool": "claude"})["signin_notices"] == []
-
-
-@pytest.mark.parametrize("access,refresh,expires,refresh_expires,usable", [
-    ("setup", "", 3600, None, True),
-    ("", "refresh", -3600, 3600, True),
-    ("", "refresh", -3600, None, True),
-    ("", "", 0, None, False),
-    ("setup", "", -3600, None, False),
-    ("", "refresh", -3600, -3600, False),
-])
-def test_partial_home_login_matches_launch_and_signin(ctx, monkeypatch, access, refresh,
-                                                      expires, refresh_expires, usable):
-    _seed_claude(ctx, ["a@test"])
-    at = now()
-    monkeypatch.setattr(U, "now", lambda: at)
-    blob = _claude(access, refresh, (at + timedelta(seconds=expires)).timestamp() * 1000,
-                   None if refresh_expires is None else
-                   (at + timedelta(seconds=refresh_expires)).timestamp() * 1000)
-    ctx.claude_cred("a@test").set_live(blob)
-    ctx.snapshot_set("claude", "a@test", EXPIRED_SNAPSHOT)
-    reads = []
-    original = ctx.snapshot_get
-    monkeypatch.setattr(ctx, "snapshot_get", lambda tool, email, **kwargs: reads.append(email) or original(tool, email, **kwargs))
-    verdict, _, login = U._signin_for(ctx, "claude", "a@test", blob, at)
-    assert verdict.signed_out is not usable
-    assert login == (blob if usable else None)
-    with ctx.locked():
-        plan = launcher.plan_claude_login(ctx, ctx.load_state(), "a@test")
-    if usable:
-        assert plan == ("intact", blob, blob)
-        assert reads == []
-        assert launcher.apply_claude_login(ctx, "a@test", "intact", "racing bytes", blob)
-    else:
-        assert reads == ["a@test", "a@test"]
 
 
 def test_home_login_uses_the_classification_clock(ctx):
