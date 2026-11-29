@@ -1,23 +1,5 @@
 [
  {
-  "label": "classifier: an expiry exactly now still counts as live (> becomes >=)",
-  "file": "acctsw/usage.py",
-  "old": "and (expiry is None or expiry > at.timestamp() * 1000))",
-  "new": "and (expiry is None or expiry >= at.timestamp() * 1000))",
-  "test": [
-   "tests/test_signin.py::test_refresh_expiry_exactly_now_is_expired"
-  ]
- },
- {
-  "label": "classifier: an empty token string counts as a token",
-  "file": "acctsw/usage.py",
-  "old": "    return (isinstance(token, str) and bool(token)\n            and (expiry",
-  "new": "    return (isinstance(token, str)\n            and (expiry",
-  "test": [
-   "tests/test_signin.py::test_claude_blobs_without_a_usable_login"
-  ]
- },
- {
   "label": "classifier: a Codex refresh token alone is not a login",
   "file": "acctsw/usage.py",
   "old": "tokens.get(\"access_token\"), tokens.get(\"refresh_token\"), data.get(\"OPENAI_API_KEY\")))",

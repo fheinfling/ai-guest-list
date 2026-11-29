@@ -288,7 +288,7 @@ class Context:
             # its label.  The caller can re-authenticate that seat without harming another one.
             return blob if blob and codex_jwt_matches(email, blob) else None
         # Claude: credential bytes never leave each seat's own home folder.
-        # Keychain access for Claude items is DELETE-ONLY (compliance/5-no-token-storage).
+        # Keychain access for Claude items is DELETE-ONLY.
         return None
 
     def snapshot_set(self, tool: str, email: str, blob: str) -> None:

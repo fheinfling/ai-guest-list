@@ -82,7 +82,7 @@ def plan_of(tool: str, blob: str | None) -> str | None:
 
 def add(ctx: Context, state: State, tool: str, *, name: str | None = None,
         email: str | None = None, blob: str | None = None) -> dict[str, Any]:
-    """Snapshot the currently-live account for ``tool`` into a seat (Codex only after step 5).
+    """Snapshot the currently-live account for ``tool`` into a seat (Codex only).
 
     Claude seats are managed by ``claudeseat.signin`` which calls ``state.upsert_seat`` directly
     and never reads credential bytes. Callers must not invoke add() for Claude.

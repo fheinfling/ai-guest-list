@@ -339,7 +339,7 @@ def _auto_switch_after_usage(ctx: Context, summary: dict[str, Any], *,
     input again under the flock immediately before the existing safe switch primitive runs.
     """
     def saved_blob(tool, email):
-        # Claude: credentials live only in seat homes; never read them (compliance/5).
+        # Claude: credentials live only in seat homes; never read them.
         if tool == "claude":
             return None
         return ctx.snapshot_get(tool, email, strict=True)

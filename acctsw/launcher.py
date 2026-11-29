@@ -283,8 +283,8 @@ POLL_MIN_FETCH_S = 240   # unforced in-wait polls: per-seat floor between usage 
 def _seat_id_for(ctx: Context, email: str | None) -> str | None:
     """The stable seat identifier for a Claude email, used to find status-line recordings.
 
-    For now this is the seat home directory's basename (``ctx.claude_home(email).name``).  Step 4
-    will introduce random-id folders; changing this ONE function is all that is needed then.
+    It is the seat folder's name (``seat["home"]``, via ``ctx.claude_home``): stable for the life
+    of the folder, which is also what Claude Code names the seat's login after.
     Returns None when ``email`` is None or the home cannot be determined.
     """
     if not email:
@@ -562,7 +562,7 @@ def _wait_for_unlock(ctx: Context, tool: str, notify: Notifier,
         # instantly, and max() with the slept-forward ``virtual`` keeps the loop terminating for both.
         return max(now(), virtual)
 
-    # compliance/5-no-token-storage: Claude uses local recordings, not network calls.
+    # Claude uses local recordings, not network calls.
     ua = None
     hard_cap = start + DEFAULT_COOLDOWN   # bound for a give_up that advertised NO unlock time
     # Forced verify sweep before any give-up (Fix A, all entries). At COLD START only,
@@ -2098,7 +2098,7 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
         excluded = set(auth_failed)
         if blocked_email:
             excluded.add(blocked_email)  # a landing seat must differ from the still-running seat
-        ua = None  # compliance/5-no-token-storage: Claude has no network UA
+        ua = None  # Claude has no network UA
 
         def _watch() -> None:
             while not watcher_stop.is_set():
@@ -3573,7 +3573,7 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 if (status > 0 and status not in _ABORT_EXITS and switches < max_switches
                         and auto_switch and (tool != "claude" or _capture_claude_resume())
                         and _exec_blocker() is None):
-                    ua = None  # compliance/5-no-token-storage: Claude has no network UA
+                    ua = None  # Claude has no network UA
                     active = running_seat()   # the seat the child was billed to when it exited
                     with ctx.locked():
                         state = ctx.load_state()

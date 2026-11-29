@@ -156,7 +156,7 @@ def _entry_from(ctx: Context, tool: str, blob: str) -> dict:
     """Build a manifest entry (records the original account email so uninstall can find the
     freshest copy of that identity rather than blindly restoring the frozen token)."""
     email = ctx.cred[tool].email_of(blob)
-    # Claude identity is now resolved via claudeauth.status (step 4+); no profile call.
+    # Claude identity is now resolved via claudeauth.status; no profile call.
     return {"present": True, "sha256": sha256_text(blob), "captured_at": iso(now()), "email": email}
 
 
@@ -195,7 +195,7 @@ def install(ctx: Context, *, dry_run: bool = False, register: bool = True,
         manifest.setdefault("entries", {})
     for tool in TOOLS:
         if tool == "claude":
-            # Claude credentials live only in each seat's home folder (compliance/5-no-token-storage).
+            # Claude credentials live only in each seat's home folder.
             # There is no stock Keychain item to back up; the factory image concept does not apply.
             manifest["entries"].setdefault(tool, {"present": False})
             plan.actions.append("skip factory image for claude: credentials live in seat homes")
@@ -227,7 +227,7 @@ def install(ctx: Context, *, dry_run: bool = False, register: bool = True,
             if not blob:
                 continue
             if tool == "claude":
-                # Claude seats are added via browser sign-in only (step 4+): identity comes from
+                # Claude seats are added via browser sign-in only: identity comes from
                 # claudeauth.status, not the profile endpoint. Skip auto-register and hint.
                 plan.actions.append(
                     f"skip register {tool}: run `acctsw signin claude` to add your Claude seat")
