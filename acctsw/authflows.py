@@ -1,8 +1,6 @@
 """Official foreground sign-in in disposable homes; protect seats from stock logout revocation."""
 from __future__ import annotations
 
-import hmac
-import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -22,49 +20,46 @@ OFFICIAL_LOGIN = {"codex": ["login"], "claude": ["auth", "login"]}
 def signin(ctx: Context, tool: str, *, seat: str | None = None, name: str | None = None, args=()) -> int:
     """Capture only an identified login. Like add/reconcile, a successful sign-in selects its owner.
 
-    No stock login is used as staging, and cleanup is strictly local: NEVER invoke logout here.
+    Claude sign-in is routed to ``claudeseat.signin`` which uses an isolated random home and
+    identifies the account via ``claude auth status`` (no OAuth profile endpoint call).
+
+    Codex: no stock login is used as staging, and cleanup is strictly local: NEVER invoke logout.
     The child owns the foreground TTY; the store lock covers filing, never login or profile HTTP.
     """
+    if tool == "claude":
+        from . import claudeseat
+        return claudeseat.signin(ctx, seat=seat, name=name, args=args)
+
     if name is not None:
         # Fail before the browser opens: a name no seat can have would otherwise be found only
         # after the user has finished signing in.
         name = accounts.normalized_name(name)
     home = None
-    service = None
     primary = None
     try:
         ctx.ensure_dirs()
         home = Path(tempfile.mkdtemp(prefix="signin-", dir=ctx.data_dir.absolute()))
         env = harden_env()
-        # A parent's secure-storage override must not redirect Claude back to a seat/stock item.
         for key in ("CLAUDE_SECURESTORAGE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
                     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"):
             env.pop(key, None)
-        if tool == "codex":
-            env["CODEX_HOME"] = str(home)
-        else:
-            env["CLAUDE_CONFIG_DIR"] = str(home)
-            env["USER"] = ctx.cred["claude"].account
-            service = claudehome.service_name(str(home))
-        exe = (ctx.codex_bin if tool == "codex" else ctx.claude_bin) or tool
+        env["CODEX_HOME"] = str(home)
+        exe = ctx.codex_bin or tool
         result = subprocess.run([exe, *OFFICIAL_LOGIN[tool], *args], env=env)
         if result.returncode:
             return result.returncode
-        blob = (CodexCredLocation(home / "auth.json").get_live() if tool == "codex"
-                else ctx.keychain.get_raw(service, ctx.cred["claude"].account))
+        blob = CodexCredLocation(home / "auth.json").get_live()
         if not blob:
             raise NoLiveCreds("sign-in did not produce credentials — please try again")
-        owner = (codex_jwt_email(blob) if tool == "codex"
-                 else identity.claude_profile_email(blob, ctx.claude_bin))
+        owner = codex_jwt_email(blob)
         if not owner:
             raise CannotIdentify("could not identify the signed-in account; no seat was changed")
         if seat and email_key(owner) != email_key(seat):
             raise AcctswError(f"signed into {owner}, not {seat}; no seat was changed. "
                               f"To add that account, run `acctsw signin {tool}` again.")
-        stock_identity = identity.claude_live_identity(ctx) if tool == "claude" else None
         with ctx.locked():
             state = ctx.load_state()
-            sync_back(ctx, state, tool, live_identity=stock_identity)
+            sync_back(ctx, state, tool)
             owner = next((e for e in state.accounts(tool) if email_key(e) == email_key(owner)), owner)
             name_problem = None
             if name is not None:
@@ -93,42 +88,14 @@ def signin(ctx: Context, tool: str, *, seat: str | None = None, name: str | None
         primary = e
         raise
     finally:
-        cleanup_errors = []
-        try:
-            if service is not None:
-                ctx.keychain.delete(service, ctx.cred["claude"].account)
-                if ctx.keychain.get_raw(service, ctx.cred["claude"].account) is not None:
-                    raise AcctswError("temporary sign-in Keychain item is still present")
-        except Exception:
-            cleanup_errors.append("could not remove the temporary sign-in Keychain item")
-        finally:
-            if home is not None:
-                try:
-                    shutil.rmtree(home)
-                except Exception:
-                    cleanup_errors.append("could not remove the temporary sign-in home")
-        if cleanup_errors:
-            if primary is not None:
-                for message in cleanup_errors:
-                    primary.add_note(message)
-            else:
-                error = AcctswError(cleanup_errors[0])
-                for message in cleanup_errors[1:]:
-                    error.add_note(message)
-                raise error from None
-
-
-def _refresh_token(blob: str) -> str | None:
-    try:
-        token = json.loads(blob)["claudeAiOauth"]["refreshToken"]
-        return token if isinstance(token, str) and token else None
-    except (ValueError, TypeError, KeyError):
-        return None
-
-
-def _same_refresh_token(a: str | None, b: str | None) -> bool:
-    # Compare in memory only; never hash or keep a credential-derived value.
-    return bool(a and b) and hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+        if home is not None:
+            try:
+                shutil.rmtree(home)
+            except Exception:
+                if primary is not None:
+                    primary.add_note("could not remove the temporary sign-in home")
+                else:
+                    raise AcctswError("could not remove the temporary sign-in home") from None
 
 
 def _shared_seat(ctx, state, tool, blob, owner=None):
@@ -136,28 +103,22 @@ def _shared_seat(ctx, state, tool, blob, owner=None):
         match = next((e for e in state.accounts(tool) if email_key(e) == email_key(owner)), None)
         if match:
             return match
-    if tool == "claude":
-        token = _refresh_token(blob)
-        for email in state.accounts(tool):
-            for stored in (ctx.claude_cred(email).get_live(), ctx.snapshot_get(tool, email)):
-                if stored and (stored == blob or _same_refresh_token(token, _refresh_token(stored))):
-                    return email
     return None
 
 
 def safe_logout(ctx: Context, tool: str) -> bool:
     """True if a shared stock login was removed locally. False permits official logout.
 
-    Prefer local evidence, then Claude's read-only profile (no refresh). Recheck credentials and
-    registration under the store lock; a racing login must never lose to an old identity answer.
+    Claude has no stock Keychain item after step 4; always return False so the official
+    ``claude auth logout`` runs without interference.
     """
+    if tool == "claude":
+        return False
     try:
         blob = ctx.cred[tool].get_live()
         if not blob:
             return False
         owner = codex_jwt_email(blob) if tool == "codex" else None
-        if tool == "claude" and not _shared_seat(ctx, ctx.load_state(), tool, blob):
-            owner = identity.claude_profile_email(blob, ctx.claude_bin)
         with ctx.locked():
             state = ctx.load_state()
             if ctx.cred[tool].get_live() != blob:
@@ -168,13 +129,7 @@ def safe_logout(ctx: Context, tool: str) -> bool:
             # Persist BEFORE deleting, so another process cannot resurrect the item after a crash.
             state.data["tools"][tool]["stock_logged_out"] = True
             state.save()
-            if tool == "codex":
-                ctx.cred[tool].auth_path.unlink(missing_ok=True)
-            else:
-                item = ctx.cred[tool]
-                ctx.keychain.delete(item.service, item.account)
-                if item.get_live() is not None:
-                    raise AcctswError("could not remove the stock Claude login — please try again")
+            ctx.cred[tool].auth_path.unlink(missing_ok=True)
         print(f"Removed the local {tool} login; seat {email} keeps its login. "
               "Use the app's sign-out to sign that seat out.")
         return True

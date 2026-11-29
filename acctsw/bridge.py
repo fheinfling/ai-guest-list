@@ -670,23 +670,14 @@ def handle(ctx: Context, message: dict) -> dict[str, Any]:
 
         if action == "switch":
             tool = message["tool"]
-            # Resolve changed Claude token owners before taking the cross-process state flock.
-            # Resolve the blob/email pair before taking the cross-process flock; reconcile_claude
-            # rechecks the exact blob under the lock before trusting the answer.
             if tool == "claude":
-                from . import claudehome, claudesync
-                claudesync.converge(ctx)
+                from . import claudehome
                 claudehome.prepare(ctx, message["email"])
-            live_identity = None
-            if tool == "claude":
-                seen = claudesync.tracker(ctx).seen.get(None)
-                live_identity = identity_mod.ClaudeLiveIdentity(
-                    seen.blob if seen else None, seen.email if seen else None)
             with ctx.locked():
                 state = ctx.load_state()
                 do_switch(ctx, state, tool, message["email"], manual=True,
                           confirmed_crossing=message.get("confirmed_crossing") is True,
-                          live_identity=live_identity)
+                          live_identity=None)
                 state.save()
             return {"ok": True, "celebrate": True, "state": snapshot_state(ctx)}
 
@@ -729,27 +720,20 @@ def handle(ctx: Context, message: dict) -> dict[str, Any]:
                                   if want_codex else 0)
             codex_session_live = (session_mod.active_session(ctx.data_dir, "codex")
                                    if want_codex else None)
-            reconcile_claude = False
-            live_identity = None
             unreadable = set()
             if want_claude and before.accounts("claude"):
                 active_claude = before.active("claude")
                 try:
-                    live_claude = ctx.cred["claude"].get_live(strict=True)
-                    saved_claude = (ctx.snapshot_get("claude", active_claude, strict=True)
-                                    if active_claude else None)
-                    captured = before.data["tools"]["claude"].get("captured_stock_digest")
-                    if live_claude != saved_claude and (
-                            not live_claude or acct._claude_digest(live_claude) != captured):
-                        live_identity = claudesync.cached_identity(ctx)
-                        reconcile_claude = True
+                    # Probe the stock Keychain item to detect locked/unreadable credentials.
+                    # Unreadable seats are excluded from refresh_live so a locked item doesn't
+                    # block other accounts or Codex handoff.
+                    ctx.cred["claude"].get_live(strict=True)
                 except usage_mod.UNREADABLE:
-                    # Locked/denied is unknown; preserve this seat and refresh the others.
-                    reconcile_claude = False
                     if active_claude:
                         unreadable.add(("claude", active_claude))
                 claude_ua = usage_mod.claude_user_agent(ctx.claude_bin)
             else:
+                active_claude = None
                 claude_ua = P.CLAUDE_USER_AGENT_FALLBACK
             with ctx.locked():
                 state = ctx.load_state()
@@ -764,16 +748,6 @@ def handle(ctx: Context, message: dict) -> dict[str, Any]:
                     except usage_mod.UNREADABLE:
                         if state.active("codex"):
                             unreadable.add(("codex", state.active("codex")))
-                if reconcile_claude:
-                    # The slow identity answer was resolved above and remains a no-op if its exact
-                    # live bytes changed before this short reconciliation write.
-                    try:
-                        acct.reconcile_claude(ctx, state, live_identity=live_identity)
-                    except usage_mod.UNREADABLE:
-                        if active_claude:
-                            unreadable.add(("claude", active_claude))
-                        if live_identity and live_identity.email:
-                            unreadable.add(("claude", live_identity.email))
             summary = usage_mod.refresh_live(
                 ctx, requested_tool, only=message.get("only"),
                 active_only=(scope == "active"), force=bool(message.get("force", False)),

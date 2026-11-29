@@ -811,75 +811,24 @@ def handle_auth_dead(ctx: Context, state, tool: str, *, exclude: set | frozenset
     return _hop_or_give_up(state, tool, exclude=skip, active=active, home=home)
 
 
-def plan_claude_login(ctx: Context, state, email: str) -> tuple[str, str, str | None] | None:
-    """A child on ``email`` says it is not logged in. Which login of this seat could it use, and
-    what would putting it back where THAT child reads it (the seat home's private item, keyed by
-    the exact CLAUDE_CONFIG_DIR the launcher hands it) take? Returns ``(how, blob, raw)``:
+def _check_claude_seat_login(ctx: Context, email: str) -> str:
+    """Check whether a Claude seat's home reports logged in via ``claude auth status``.
 
-    - ``"intact"``: the home item is readable and usable as is — only the child's view is stale;
-    - ``"repair"``: the home item decodes to a usable login but is not stored as the raw JSON
-      Claude Code parses (e.g. an old engine's base64) — rewrite the same login raw;
-    - ``"restore"``: the home item is missing, wiped or unreadable as a login — reinstall the seat's
-      snapshot;
-
-    and ``raw`` is the item's stored bytes now, for apply's compare-and-swap. None when the seat has
-    no usable login: removed/quarantined, or no snapshot that is provably not stale. Caller holds
-    ctx.locked(); this only reads (a base64 item is healed by the read itself, as everywhere).
-
-    Which login that is, is ``usage.claude_launch_login`` — the same decision the seat's sign-in
-    verdict reports, so a seat shown signed in is one this can put back. The caller still has to
-    verify a snapshot against the usage endpoint before installing it."""
-    if state.get_seat("claude", email) is None \
-            or (ctx.claude_home(email) / ".acctsw-quarantined").exists():
-        return None
-    from . import claudesync
-    item = ctx.claude_cred(email)
-    raw = item.keychain.get_raw(item.service, item.account)
-    current = item.get_live()
-    seen = claudesync.tracker(ctx).seen.get(email)
-    launch = usage_mod.claude_launch_login(current, lambda: ctx.snapshot_get("claude", email),
-                                           seen.blob if seen else None)
-    if launch is None:
-        return None
-    where, blob = launch
-    if where == "home":
-        return ("intact" if raw == current else "repair"), current, raw
-    return "restore", blob, raw
-
-
-def apply_claude_login(ctx: Context, email: str, how: str, blob: str, raw: str | None) -> bool:
-    """Write a planned login into the seat's home item as raw JSON. Caller holds ctx.locked().
-
-    A cooperative compare-and-swap (as claudesync does — the Keychain has none against Claude):
-    if the item changed since it was planned, a fresh /login or a sibling's write landed, and it
-    is used as is rather than overwritten with our copy. True when the item now holds a usable
-    login."""
-    item = ctx.claude_cred(email)
-    stored = item.keychain.get_raw(item.service, item.account)
-    if stored == blob:
-        return True
-    if how == "intact" or stored != raw:
-        return usage_mod.login_usable("claude", item.get_live())
-    item.set_live(blob)
-    return True
-
-
-def _verify_claude_login(blob: str, get, ua: str | None) -> str:
-    """Check whether a Claude login is still usable WITHOUT calling the usage endpoint.
-
-    Uses ``claude auth status`` via ``claudeauth.status()``.  Returns:
-      "ok"      — the seat's folder reports logged in,
-      "dead"    — the seat's folder reports logged out or the check failed definitively,
+    Returns:
+      "ok"      — the seat home reports logged in,
+      "dead"    — the seat home reports logged out,
       "unknown" — could not determine (tool not found, timeout, etc.).
 
-    ``blob`` and ``get``/``ua`` are accepted for call-site compatibility but are not used here;
-    all checks are local (``claude auth status --json`` is a subprocess, no network token call).
+    Runs outside the store lock (subprocess call).
     """
-    # Local check only: Claude usage is never fetched over the network.
-    # Instead: a usable blob (has a valid access or refresh token) is "ok".
-    if not usage_mod.login_usable("claude", blob):
-        return "dead"
-    return "ok"
+    from . import claudeauth
+    try:
+        auth = claudeauth.status(ctx, ctx.claude_home(email))
+        if auth is None:
+            return "unknown"
+        return "ok" if auth.logged_in else "dead"
+    except Exception:
+        return "unknown"
 
 
 def handle_exhausted(ctx: Context, state, tool: str, *, get=usage_mod._default_get,
@@ -983,7 +932,7 @@ def _exitcode(raw_status: int) -> int:
 
 # Standard-library modules the engine imports inside functions. A test keeps this list complete.
 LAZY_STDLIB = ("datetime", "email.utils", "hashlib", "importlib", "json", "math", "pathlib",
-               "pkgutil", "plistlib", "random", "shlex", "signal", "time")
+               "pkgutil", "plistlib", "random", "shlex", "shutil", "signal", "time")
 
 
 def preload_engine() -> list[str]:
@@ -2725,50 +2674,36 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
             return False
 
         def _relogin(clear: Callable[[], None]) -> bool | None:
-            """Claude printed its own "… · run /login" banner. That is usually the child's credential
-            LOCATION (gone, rewritten, unreadable), not a dead account, and a hop would abandon a
-            perfectly good seat. So put the seat's login back where the child reads it and restart
-            it on the SAME seat with resume. True: stop for that restart (``hit`` filled). False:
-            the login is back but the child is left alone, said why once. None: not ours to fix —
-            the seat has no usable login (none stored, a stale or disproved one, an unreadable
-            keychain), it already got a restore within RELOGIN_COOLDOWN_S (so it did not take), or
-            the relaunch budget is spent — so the caller takes the ordinary dead-seat path.
+            """Claude printed its own "… · run /login" banner.
 
-            Claude re-reads its item about every 30s and adopts a changed one on a 401, but its
-            status-area notice only clears on its own credentials-changed event, so the banner stays
-            up either way: the restart is what reliably brings the session back. The write happens
-            before the stop checks, so even a child we may not restart finds its login there."""
+            Ask ``claude auth status`` whether the seat home is still logged in. If it is,
+            the credential is intact and the child just needs a restart on the same seat.
+            If it is not, there is nothing to restore here — take the ordinary dead-seat path.
+
+            True: stop for a restart (``hit`` filled). False: logged in but child left alone.
+            None: not logged in, budget spent, or within cooldown — caller takes dead-seat path.
+            """
             seat = launch_email
             last = relogin_at.get(seat)
             if (not seat or switches >= max_switches
                     or (last is not None and time.monotonic() - last < RELOGIN_COOLDOWN_S)):
                 return None
-            relogin_at[seat] = time.monotonic()   # one attempt per window, whatever it finds
+            relogin_at[seat] = time.monotonic()
             try:
-                with ctx.locked():
-                    plan = plan_claude_login(ctx, ctx.load_state(), seat)
-                if plan is None:
+                # Run outside the store lock (subprocess call).
+                verdict = _check_claude_seat_login(ctx, seat)
+                if verdict == "dead":
                     return None
-                how, blob, raw = plan
-                # The state flock is never held across this network call (locked()'s contract).
-                verdict = _verify_claude_login(
-                    blob, get, usage_mod.claude_user_agent(getattr(ctx, "claude_bin", None)))
-                # A disproved token is a dead seat whatever its location; a snapshot we would WRITE
-                # needs positive proof, since a stale one can cost every process on this seat.
-                if verdict == "dead" or (how == "restore" and verdict != "ok"):
+                if verdict == "unknown":
                     return None
-                with ctx.locked():
-                    if not apply_claude_login(ctx, seat, how, blob, raw):
-                        return None
             except Exception:
-                return None   # e.g. a locked keychain: nothing a restart can fix
+                return None
             clear()
             why = ("auto-switch is off, so restart claude to pick it up"
                    if not _auto_switch_is_on() else
                    None if _capture_claude_resume() else
                    "this session couldn't be identified for resume; restart claude yourself")
             if why:
-                # Left alive: its redraws of the same banner must not re-decide every frame.
                 scan["next_probe"] = time.monotonic() + PROBE_COOLDOWN_S
                 notify(f"claude: {seat} was signed out of this session — its login is back; {why}")
                 return False
@@ -3104,12 +3039,14 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                                   home=launch_email).available
 
             def _login_loadable(email: str) -> bool:
-                """Would a child launched on ``email`` find a login it can use?"""
+                """Would a child launched on ``email`` find a login it can use?
+
+                Runs ``claude auth status`` on the seat home outside the lock.
+                """
                 try:
-                    with ctx.locked():
-                        return plan_claude_login(ctx, ctx.load_state(), email) is not None
+                    return _check_claude_seat_login(ctx, email) == "ok"
                 except Exception:
-                    return False   # e.g. a locked keychain: no restart into "not logged in"
+                    return False
 
             def _tick() -> bool:
                 if key_request is not None:

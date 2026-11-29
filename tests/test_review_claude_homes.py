@@ -200,13 +200,12 @@ def test_live_fork_does_not_offer_a_paid_handoff(ctx, monkeypatch):
     assert not handoff.pending(ctx)
 
 
-def test_manual_switch_probes_the_active_private_home_before_lock(ctx, monkeypatch):
+def test_manual_switch_prepares_home_before_lock(ctx, monkeypatch):
+    # Step 4: identity probes removed from switch; claudehome.prepare() runs before the lock.
     setup(ctx)
-    ctx.claude_cred("a@test").set_live("fresh private bytes")
-    ctx.cred["claude"].set_live("unrelated stock login")
-    calls = []
     held = False
     locked = ctx.locked
+    prepare_calls = []
     @contextmanager
     def track_lock():
         nonlocal held
@@ -217,16 +216,16 @@ def test_manual_switch_probes_the_active_private_home_before_lock(ctx, monkeypat
             finally:
                 held = False
     monkeypatch.setattr(ctx, "locked", track_lock)
-    def probe(c, *, email=None):
-        assert not held
-        calls.append(email)
-        assert email in (None, "a@test", "b@test")
-        return identity.ClaudeLiveIdentity((c.claude_cred(email) if email else c.cred["claude"]).get_live(), email)
-    monkeypatch.setattr(identity, "claude_live_identity", probe)
+    from acctsw import claudehome
+    orig_prepare = claudehome.prepare
+    def spy_prepare(c, email):
+        assert not held, "prepare must run before the lock"
+        prepare_calls.append(email)
+        return orig_prepare(c, email)
+    monkeypatch.setattr(claudehome, "prepare", spy_prepare)
     result = bridge.handle(ctx, {"action": "switch", "tool": "claude", "email": "b@test"})
     assert result["ok"], result
-    assert set(calls) == {None, "a@test", "b@test"}
-    assert ctx.claude_cred("a@test").get_live() == "fresh private bytes"
+    assert "b@test" in prepare_calls
     assert ctx.load_state().active("claude") == "b@test"
 
 

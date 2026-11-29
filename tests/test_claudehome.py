@@ -242,21 +242,6 @@ def test_identity_answer_is_rechecked_and_removed_seat_cannot_be_resurrected(ctx
     assert ctx.snapshot_get("claude", "a@test") != "new"
 
 
-def test_claude_profile_is_scoped_to_home_and_bound_to_exact_bytes(ctx, homes):
-    seed(ctx)
-    homes.ensure_home(ctx, "a@test")
-    ctx.cred["claude"].set_live(make_claude_blob().replace('"x"', '"stock"'))
-    seen = []
-    def get(url, headers, timeout):
-        seen.append((url, headers, timeout))
-        return 200, '{"account":{"email":"a@test"}}'
-    result = identity.claude_live_identity(ctx, email="a@test", get=get)
-    assert result == identity.ClaudeLiveIdentity(ctx.claude_cred("a@test").get_live(), "a@test")
-    assert seen[0][0] == "https://api.anthropic.com/api/oauth/profile"
-    assert seen[0][1]["Authorization"] == "Bearer a"
-    assert seen[0][2] == 10.0
-
-
 def test_usage_reads_current_home_tokens_for_active_and_parked_seats(ctx, homes):
     seed(ctx)
     homes.ensure_home(ctx, "a@test")
@@ -661,44 +646,6 @@ def test_canonical_claude_path_rejects_managed_homes_but_honors_custom_dirs(tmp_
     assert paths._canonical_claude_home() == Path("relative/config")
 
 
-def test_stock_config_hash_and_status_preserve_trailing_slash(ctx, homes, monkeypatch):
-    from acctsw import context, paths
-    raw = str(ctx.claude_real) + "/"
-    monkeypatch.setattr(context, "SecurityKeychain", lambda: ctx.keychain)
-    monkeypatch.setattr(context, "which_tool", lambda _: "/fake/claude")
-    monkeypatch.setattr(paths, "CLAUDE_CONFIG_DIR", ctx.claude_real)
-    monkeypatch.delenv("ACCTSW_CLAUDE_SHARED_EXPLICIT", raising=False)
-    monkeypatch.delenv("ACCTSW_CLAUDE_STOCK_CONFIG", raising=False)
-    monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", raw)
-    made = context.Context.default()
-    assert made.cred["claude"].service == homes.service_name(raw)
-    assert made._claude_config_value == raw
-    blob = make_claude_blob()
-    made.cred["claude"].set_live(blob)
-    result = identity.claude_live_identity(made, get=lambda *a:
-                                          (200, '{"account":{"email":"a@test"}}'))
-    assert result == identity.ClaudeLiveIdentity(blob, "a@test")
-
-
-@pytest.mark.parametrize("explicit", [False, True])
-def test_stock_identity_environment_is_distinct_from_home_identity(ctx, homes, monkeypatch, explicit):
-    seed(ctx)
-    homes.ensure_home(ctx, "a@test")
-    ctx.claude_bin = "/fake/claude"
-    ctx.claude_config_explicit = explicit
-    ctx.cred["claude"].set_live(make_claude_blob().replace('"x"', '"stock"'))
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/inherited/private/home")
-    monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/stock-storage")
-    seen = []
-    def get(url, headers, timeout):
-        seen.append(headers["Authorization"])
-        return 200, '{"account":{"email":"a@test"}}'
-    monkeypatch.setattr(usage, "_default_get", get)
-    monkeypatch.setattr(usage, "claude_user_agent", lambda *_: "fake")
-    assert identity.live_email(ctx, "claude") == "a@test"
-    identity.claude_live_identity(ctx, email="a@test")
-    assert seen == ["Bearer stock", "Bearer a"]
 
 
 @pytest.mark.parametrize("answer", [[], None, {"account":{"email":12}},
@@ -707,15 +654,6 @@ def test_profile_requires_an_object_and_a_nonempty_string_email(answer):
     assert identity.claude_profile_email(make_claude_blob(),
         get=lambda *a: (200, json.dumps(answer))) is None
 
-
-def test_direct_profile_discards_config_environment(monkeypatch):
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/original")
-    monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/original-secure")
-    def get(url, headers, timeout):
-        assert url == "https://api.anthropic.com/api/oauth/profile"
-        assert headers["Authorization"] == "Bearer x" and timeout == 10.0
-        return 200, '{"account":{"email":"a@test"}}'
-    assert identity.claude_profile_email(make_claude_blob(), get=get) == "a@test"
 
 
 @pytest.mark.parametrize("same", [True, False])

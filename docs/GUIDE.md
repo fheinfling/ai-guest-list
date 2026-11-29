@@ -204,10 +204,11 @@ without logging each other out. Your projects, conversation history, settings an
 stay available across accounts. Plain `claude` follows the account you select in the app.
 
 Signing in another account never signs out the others. Use **＋** or **sign in again** in the app,
-or `acctsw signin codex` / `acctsw signin claude`. Each official browser sign-in runs privately,
-then selects the identified account, just like `acctsw add`. To repair one seat, use
-`acctsw signin <tool> --seat EMAIL`; signing into a different account leaves that seat untouched.
-`acctsw add <tool>` can still import an existing stock login.
+or `acctsw signin codex` / `acctsw signin claude`. Each official browser sign-in runs in a
+private home, then identifies the account — from the `id_token` JWT for Codex and from
+`claude auth status` for Claude (no Anthropic API call) — and saves the seat. To repair one
+seat, use `acctsw signin <tool> --seat EMAIL`; signing into a different account leaves that seat
+untouched. `acctsw add <tool>` can still import an existing stock login.
 
 Through the wrappers, `codex logout` and `claude auth logout` remove only the stock login when
 it belongs to a registered seat. Use the app's sign-out to really sign a seat out. Plain tools

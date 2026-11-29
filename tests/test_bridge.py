@@ -40,28 +40,21 @@ def test_shared_account_warning_rides_the_nested_state(ctx):
     assert len(r["state"]["warnings"]) == 1 and "same account" in r["state"]["warnings"][0]
 
 
-def test_usage_reconciles_both_provider_identities_before_poll(ctx, monkeypatch):
-    """A poll captures a changed Claude login, while ordinary ticks skip the slow profile lookup."""
+def test_usage_reconciles_codex_identity_before_poll(ctx, monkeypatch):
+    """A usage poll calls reconcile_codex for Codex. Claude no longer uses stock reconciliation
+    (step 4: per-home credential items; reconcile_claude is a no-op stub)."""
     seen = []
     ctx.cred["claude"].set_live(make_claude_blob("max"))
     acct.add(ctx, ctx.load_state(), "claude", email="c@x.com")
     ctx.cred["claude"].set_live(make_claude_blob("pro"))
     monkeypatch.setattr(acct, "reconcile_codex", lambda _ctx, _state: seen.append("codex"))
-    monkeypatch.setattr(
-        bridge.identity_mod, "claude_live_identity",
-        lambda _ctx, *, email=None: bridge.identity_mod.ClaudeLiveIdentity(
-            blob=(ctx.claude_cred(email) if email else ctx.cred["claude"]).get_live(),
-            email="c@x.com"),
-    )
-    monkeypatch.setattr(
-        acct, "reconcile_claude",
-        lambda _ctx, _state, **_kwargs: seen.append("claude"),
-    )
     monkeypatch.setattr(bridge.usage_mod, "refresh_live",
                         lambda _ctx, _tool=None, **_kwargs: {"codex": {}, "claude": {}})
     result = bridge.handle(ctx, {"action": "usage"})
     assert result["ok"] is True
-    assert seen == ["codex", "claude"]
+    # Codex is still reconciled; Claude reconciliation no longer runs in the usage poll.
+    assert "codex" in seen
+    assert "claude" not in seen
 
 
 def test_usage_auto_switches_a_confirmed_limited_codex_seat_to_a_fresh_spare(ctx, monkeypatch):

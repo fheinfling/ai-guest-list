@@ -1252,7 +1252,7 @@ def test_real_connection_failures_keep_status_zero(monkeypatch, error, wrapped):
     assert U.fetch_codex("token", None).error == expected
 
 
-@pytest.mark.parametrize("url", [P.CODEX_USAGE_URL, P.CLAUDE_PROFILE_URL])
+@pytest.mark.parametrize("url", [P.CODEX_USAGE_URL])
 @pytest.mark.parametrize("reason", [socket.gaierror(socket.EAI_NONAME, "DNS unavailable"),
                                     ConnectionRefusedError("connection refused"),
                                     *[OSError(code, "connection unavailable") for code in (
@@ -1269,7 +1269,7 @@ def test_pre_request_url_errors_are_offline(monkeypatch, url, reason):
     assert U.fetch_codex("token", None).error == "offline"
 
 
-@pytest.mark.parametrize("url", [P.CODEX_USAGE_URL, P.CLAUDE_PROFILE_URL])
+@pytest.mark.parametrize("url", [P.CODEX_USAGE_URL])
 @pytest.mark.parametrize("error", [TimeoutError("read timed out"),
                                     ConnectionResetError("response reset"),
                                     OSError(errno.EHOSTUNREACH, "bare read error")])

@@ -99,8 +99,12 @@ def add(ctx: Context, state: State, tool: str, *, name: str | None = None,
     live = blob if blob is not None else ctx.cred[tool].get_live()
     if not live:
         raise NoLiveCreds(f"no live {tool} credentials — run `acctsw signin {tool}`")
-    em = email or (identity.claude_profile_email(live, ctx.claude_bin) if tool == "claude"
-                   else identity.live_email(ctx, tool))
+    if tool == "claude" and not email:
+        # Claude identity is resolved via claudeauth.status (step 4+), not the profile endpoint.
+        # Callers that have an email (e.g. claudeseat.signin) pass it explicitly.
+        raise CannotIdentify(
+            "could not determine the account email for claude — run `acctsw signin claude`")
+    em = email or identity.live_email(ctx, tool)
     if not em:
         raise CannotIdentify(f"could not determine the account email for {tool}")
     if tool == "claude":
@@ -193,72 +197,12 @@ def _claude_digest(blob: str) -> str:
 def reconcile_claude(
         ctx: Context, state: State,
         *, live_identity: identity.ClaudeLiveIdentity | None = None) -> str | None:
-    """Capture a fresh/out-of-band Claude Keychain login into the matching seat snapshot.
+    """Stub: Claude seats use per-home credential items; stock reconciliation is no longer done.
 
-    Claude's credential blob has no email, so comparing it with ``state.active`` cannot identify its
-    owner. Anthropic's OAuth profile identifies the access token's owner: a known out-of-band
-    login is adopted and captured under its real seat, while an unknown/inconclusive identity is
-    never written over the old active seat's snapshot. Lock-owning callers resolve and pass
-    ``live_identity`` before taking the flock; direct callers may omit it when no lock is held.
-    The blob/email pair is revalidated here so a login racing between those phases is also a no-op.
+    Claude identity is resolved via claudeauth.status (step 4+). This function is retained
+    so call sites in switch.py and bridge.py compile; it is a no-op until step 5 removes it.
     """
-    if not state.accounts("claude"):
-        return None
-    if live_identity is None:
-        current = ctx.cred["claude"].get_live()
-        if (not current or state.data["tools"]["claude"].get("captured_stock_digest")
-                == _claude_digest(current)):
-            return None
-    resolved = live_identity or identity.claude_live_identity(ctx)
-    live = resolved.blob
-    if live and state.data["tools"]["claude"].get("captured_stock_digest") == _claude_digest(live):
-        return None
-    if not live:
-        return None
-    # The identity answer belongs only to the exact bytes sent to the profile endpoint. If an
-    # official login replaced the Keychain item while the caller waited for the flock, writing the
-    # new bytes under the old answer would recreate the cross-account snapshot corruption guard.
-    if ctx.cred["claude"].get_live() != live:
-        return None
-    em = resolved.email
-    if not em:
-        return None
-    em = next((known for known in state.accounts("claude") if email_key(known) == email_key(em)), None)
-    if em is None:
-        return None
-    # Reconciliation must not bypass convergence's owner/CAS/ambiguity decision. In particular,
-    # a tie between two changed copies is NOT authority to reinstall stock over a private home.
-    home = ctx.claude_cred(em).get_live()
-    if home is not None and home != live:
-        if not ctx._store_lock_held():
-            from . import claudesync
-            claudesync.converge(ctx)
-            state.data = ctx.load_state().data
-            home = ctx.claude_cred(em).get_live()
-        if home != live or ctx.cred["claude"].get_live() != live:
-            return None
-    before = ctx.snapshot_get("claude", em)
-    from . import claudesync
-    tracker = claudesync.tracker(ctx)
-    coordinated = any(seen and seen.blob == live for seen in
-                      (tracker.proofs.get(None), tracker.seen.get(None)))
-    if coordinated and before != live:
-        # The coordinator deliberately preserved a racing/ambiguous snapshot. Never bypass it.
-        return None
-    changed = before != live
-    if changed:
-        ctx.snapshot_set("claude", em, live)
-    if home is None:
-        from . import claudehome
-        # Observer capture may seed an empty item, but may not replace a racing home login.
-        claudehome.ensure_home(ctx, em, capture=True)
-    state.data["tools"]["claude"]["captured_stock_digest"] = _claude_digest(live)
-    if changed:
-        _creds_refreshed(state, "claude", em)
-    if state.active("claude") != em:
-        state.set_active("claude", em)
-    state.save()
-    return em
+    return None
 
 
 def remove(ctx: Context, state: State, tool: str, email: str) -> bool:

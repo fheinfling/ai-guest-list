@@ -31,12 +31,10 @@ def sync_back(ctx: Context, state: State, tool: str, *,
     Lock-owning Claude callers must resolve and pass ``live_identity`` before taking the flock.
     """
     if tool == "claude":
-        # Lazy import avoids accounts -> usage/state imports becoming a module cycle. An unknown or
-        # unreadable CLI identity is deliberately a no-op: proceeding was the permanent guard bypass
-        # that let account B's Keychain bytes overwrite active seat A.
-        from .accounts import reconcile_claude
-        if reconcile_claude(ctx, state, live_identity=live_identity) is None:
-            return False
+        # Claude seats use their own per-home credential items; there is no stock Keychain item
+        # to sync back to. The per-home sync_back in claudehome.py handles Claude credential
+        # capture separately. Step 4: stock reconcile_claude is no longer called here.
+        return False
     active = state.active(tool)
     if not active:
         return False
