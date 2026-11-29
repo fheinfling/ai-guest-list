@@ -112,6 +112,18 @@ def _no_background_keep_warm(request, monkeypatch):
     if not request.node.get_closest_marker("keep_warm_poll"):
         from acctsw import bridge
         monkeypatch.setattr(bridge, "_start_keep_warm", lambda _ctx: None)
+        monkeypatch.setattr(bridge, "_start_auth_refresh", lambda _ctx: None)
+
+
+@pytest.fixture(autouse=True)
+def _never_run_the_real_claude_auth(request, monkeypatch):
+    """`claude auth status/login` must never reach the installed Claude binary from a test: a test
+    that needs an answer fakes claudeauth.status/login (or subprocess.run) itself. The claudeauth
+    unit tests fake subprocess.run and check which binary is chosen, so they keep the real lookup."""
+    from acctsw import claudeauth
+    if request.module.__name__.endswith("test_claudeauth"):
+        return
+    monkeypatch.setattr(claudeauth, "_claude_exe", lambda ctx: "/nonexistent/claude-in-tests")
 
 
 def strip_settings_arg(argv: list) -> list:

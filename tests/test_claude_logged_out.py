@@ -124,3 +124,75 @@ def test_prose_in_a_live_session_never_restarts_it(ctx):
     assert len(calls) == 1
 
 
+
+
+def _auth_status(logged_in_by_home):
+    """Fake `claude auth status`: logged in or not, per seat folder name."""
+    from acctsw import claudeauth
+
+    def status(ctx, home):
+        return claudeauth.AuthStatus(email="x@test",
+                                     logged_in=logged_in_by_home.get(home.name, False))
+    return status
+
+
+def test_banner_on_a_seat_still_logged_in_restarts_the_same_seat_without_continue(ctx,
+                                                                                  monkeypatch):
+    """`claude auth status` says the seat's own folder is still signed in: restart there and
+    resume — no token is read or restored, and no automatic prompt is sent."""
+    from acctsw import claudeauth
+    setup(ctx)
+    a = ctx.claude_home("a@test").name
+    monkeypatch.setattr(claudeauth, "status", _auth_status({a: True}))
+    calls = []
+
+    def spawn(argv, output, on_tick=None, *, env=None):
+        calls.append((strip_settings_arg(argv), env["CLAUDE_CONFIG_DIR"]))
+        if len(calls) == 1:
+            assert output(BANNER)
+            return 1
+        return 0
+
+    assert L.run(ctx, "claude", ["--session-id", "s1"], spawn=spawn,
+                 get=lambda *a: pytest.fail("no network call")) == 0
+    assert calls[1] == (["claude", "--resume", "s1"], str(ctx.claude_home("a@test")))
+
+
+def test_banner_on_a_logged_out_seat_hops_and_continues(ctx, monkeypatch):
+    from acctsw import claudeauth
+    setup(ctx)
+    b = ctx.claude_home("b@test").name
+    monkeypatch.setattr(claudeauth, "status", _auth_status({b: True}))
+    calls = []
+
+    def spawn(argv, output, on_tick=None, *, env=None):
+        calls.append((strip_settings_arg(argv), env["CLAUDE_CONFIG_DIR"]))
+        if len(calls) == 1:
+            assert output(BANNER)
+            return 1
+        return 0
+
+    assert L.run(ctx, "claude", ["--session-id", "s1"], spawn=spawn,
+                 get=lambda *a: pytest.fail("no network call")) == 0
+    assert calls[1] == (["claude", "--resume", "s1", L.AUTO_CONTINUE_PROMPT],
+                        str(ctx.claude_home("b@test")))
+
+
+def test_a_banner_right_after_a_same_seat_restart_takes_the_dead_seat_hop(ctx, monkeypatch):
+    """Loop guard: a seat that says "logged in" but keeps showing the banner is left behind."""
+    from acctsw import claudeauth
+    setup(ctx)
+    a, b = ctx.claude_home("a@test").name, ctx.claude_home("b@test").name
+    monkeypatch.setattr(claudeauth, "status", _auth_status({a: True, b: True}))
+    homes = []
+
+    def spawn(argv, output, on_tick=None, *, env=None):
+        homes.append(env["CLAUDE_CONFIG_DIR"])
+        if len(homes) <= 2:
+            assert output(BANNER)
+            return 1
+        return 0
+
+    assert L.run(ctx, "claude", ["--session-id", "s1"], spawn=spawn,
+                 get=lambda *a: pytest.fail("no network call")) == 0
+    assert homes == [str(ctx.claude_home(e)) for e in ("a@test", "a@test", "b@test")]

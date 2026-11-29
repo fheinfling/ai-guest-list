@@ -81,6 +81,8 @@ def test_new_home_deletes_any_leftover_keychain_item(ctx, monkeypatch):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("sub_type,expected", [
+    ("team", "Team"),
+    ("enterprise", "Enterprise"),
     ("max", "Max"),
     ("pro", "Pro"),
     ("free", "Free"),
@@ -242,25 +244,66 @@ def test_rehome_raises_for_unknown_seat(ctx):
 # gc_retired
 # ---------------------------------------------------------------------------
 
-def test_gc_retired_removes_deferred_homes(ctx, monkeypatch):
+def _signed_in(ctx, monkeypatch):
     monkeypatch.setattr(claudeauth, "login", _fake_login(0))
     monkeypatch.setattr(claudeauth, "status", _fake_status(_status()))
     monkeypatch.setattr(claudehome, "merge_config", lambda *a, **kw: None)
-    monkeypatch.setattr(claudehome, "mirror_identity", lambda *a, **kw: None)
     claudeseat.signin(ctx)
+    return ctx.load_state().get_seat("claude", "a@test")["home"]
 
+
+def _item(ctx, home_id):
+    return ctx.keychain.get_raw(claudehome.service_name(str(ctx.data_dir / "clh" / home_id)),
+                                ctx.cred["claude"].account)
+
+
+def test_signing_in_again_retires_the_old_folder_and_its_login(ctx, monkeypatch):
+    old = _signed_in(ctx, monkeypatch)
+    assert _item(ctx, old) is not None
+    claudeseat.signin(ctx)
+    new = ctx.load_state().get_seat("claude", "a@test")["home"]
+    assert new != old
+    assert not (ctx.data_dir / "clh" / old).exists()
+    assert _item(ctx, old) is None
+    assert (ctx.data_dir / "clh" / new).is_dir()
+
+
+def test_a_folder_in_use_is_kept_until_its_sessions_exit(ctx, monkeypatch):
+    """A running Claude keeps the CLAUDE_CONFIG_DIR it started with: never delete it under it."""
+    from acctsw import session
+    old = _signed_in(ctx, monkeypatch)
+    alive = {4242}
+    monkeypatch.setattr(session, "active_sessions",
+                        lambda data_dir, tool, **kw: [{"email": "a@test", "pid": 4242}]
+                        if tool == "claude" and alive else [])
+    monkeypatch.setattr(session, "_alive", lambda pid: pid in alive)
+    claudeseat.signin(ctx)
     state = ctx.load_state()
-    old_id = state.get_seat("claude", "a@test")["home"]
-    old_home = ctx.data_dir / "clh" / old_id
+    assert (ctx.data_dir / "clh" / old).is_dir() and _item(ctx, old) is not None
+    assert state.data["tools"]["claude"]["retired_homes"] == [{"id": old, "pids": [4242]}]
+    assert claudeseat.gc_retired(ctx, state) == 0          # still running
+    alive.clear()
+    assert claudeseat.gc_retired(ctx, state) == 1
+    assert not (ctx.data_dir / "clh" / old).exists() and _item(ctx, old) is None
+    assert "retired_homes" not in state.data["tools"]["claude"]
 
-    # Manually add a retired home with no active session.
-    state.data.setdefault("_retired_homes", []).append(old_id)
-    state.save()
 
-    removed = claudeseat.gc_retired(ctx, state)
-    assert removed == 1
-    assert not old_home.exists()
-    assert "_retired_homes" not in state.data
+def test_a_failed_sign_in_leaves_no_folder_and_no_saved_login(ctx, monkeypatch):
+    monkeypatch.setattr(claudeauth, "login", _fake_login(0))       # Claude Code saved a login…
+    monkeypatch.setattr(claudeauth, "status", _fake_status(_status(email="other@test")))
+    monkeypatch.setattr(claudehome, "merge_config", lambda *a, **kw: None)
+    with pytest.raises(AcctswError, match="no seat was changed"):
+        claudeseat.signin(ctx, seat="a@test")                      # …for the wrong account
+    clh = ctx.data_dir / "clh"
+    assert not clh.exists() or list(clh.iterdir()) == []
+    assert not any(svc.startswith("Claude Code-credentials-")
+                   for svc, _acct in ctx.keychain._store)
+
+
+def test_sign_in_never_copies_the_login_to_the_stock_item(ctx, monkeypatch):
+    before = ctx.cred["claude"].get_live()
+    _signed_in(ctx, monkeypatch)
+    assert ctx.cred["claude"].get_live() == before
 
 
 # ---------------------------------------------------------------------------

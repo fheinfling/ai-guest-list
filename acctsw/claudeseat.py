@@ -115,6 +115,9 @@ def signin(ctx: Context, seat: str | None = None, name: str | None = None, args=
             plan = _plan_from_subscription(auth.subscription_type)
 
             seat_obj = state.upsert_seat("claude", email, name=name, plan=plan)
+            # Re-signing an existing seat: its old folder is retired below (never renamed — the
+            # Keychain item name derives from the folder path).
+            old_home = seat_obj.get("home")
             seat_obj["home"] = home.name
             seat_obj["auth"] = auth_dict
             if plan:
@@ -127,8 +130,11 @@ def signin(ctx: Context, seat: str | None = None, name: str | None = None, args=
             # Invalidate the home mapping cache so ctx.claude_home picks up the new entry.
             ctx.__dict__.pop("_claude_home_cache", None)
 
+            if old_home and old_home != home.name:
+                retire(ctx, state, old_home, email=email)
             state.data["tools"]["claude"].pop("stock_logged_out", None)
-            switch(ctx, state, "claude", email, sync=False)
+            # mirror=False: a seat's login lives only in its own folder; never copy it to stock.
+            switch(ctx, state, "claude", email, sync=False, mirror=False)
 
         _succeeded = True
         print(f"✓ seat saved — claude:{email} (now on the floor)")
@@ -140,12 +146,9 @@ def signin(ctx: Context, seat: str | None = None, name: str | None = None, args=
         raise AcctswError("sign-in failed — please try again") from None
     finally:
         if not _succeeded:
-            # On failure, remove the home we created.
-            import shutil
-            try:
-                shutil.rmtree(home, ignore_errors=True)
-            except Exception:
-                pass
+            # On failure, remove the home we created and whatever login Claude Code may already
+            # have saved for it (delete-only, never read).
+            _delete_home(ctx, home)
 
 
 def _plan_from_subscription(subscription_type: str | None) -> str | None:
@@ -186,6 +189,16 @@ def refresh_auth_status(ctx: Context, email: str) -> None:
         state.save()
 
 
+def _delete_home(ctx: Context, home: Path) -> None:
+    """Remove a seat folder and its Keychain item. Delete-only: the item is never read."""
+    import shutil
+    try:
+        ctx.keychain.delete(claudehome.service_name(str(home)), ctx.cred["claude"].account)
+    except Exception:
+        pass
+    shutil.rmtree(home, ignore_errors=True)
+
+
 def rehome(ctx: Context, state: "State", email: str, new_id: str) -> str:
     """Point a seat at a new home id, retiring the old one.
 
@@ -198,61 +211,55 @@ def rehome(ctx: Context, state: "State", email: str, new_id: str) -> str:
     seat["home"] = new_id
     ctx.__dict__.pop("_claude_home_cache", None)
     if old_id and old_id != new_id:
-        retire(ctx, state, old_id)
+        retire(ctx, state, old_id, email=email)
         return old_id
     return new_id
 
 
-def retire(ctx: Context, state: "State", home_id: str) -> bool:
-    """Delete a seat home directory and its Keychain item if no live session uses it.
+def retire(ctx: Context, state: "State", home_id: str, *, email: str | None = None) -> bool:
+    """Delete a retired seat folder and its Keychain item, or defer it while sessions use it.
 
-    Returns True if the home was removed, False if deferred (session still running) or
-    the home did not exist.
+    A supervised session keeps the CLAUDE_CONFIG_DIR it was started with, so every terminal
+    running on ``email`` right now may still be on this folder. Their pids are recorded in
+    ``tools.claude.retired_homes`` and ``gc_retired`` removes the folder once all have exited.
+    Returns True if the folder was removed now.
     """
     from . import session as session_mod
-    clh_root = ctx.data_dir / "clh"
-    home = clh_root / home_id
-    # Check whether a session is active on this home.
-    for record in session_mod.active_sessions(ctx.data_dir, "claude"):
-        if record.get("home") == home_id:
-            # Defer: mark for GC and leave the home intact.
-            retired = state.data.setdefault("_retired_homes", [])
-            if home_id not in retired:
-                retired.append(home_id)
-            return False
-    # No active session: remove the home and its Keychain item.
-    svc = claudehome.service_name(str(home))
-    try:
-        ctx.keychain.delete(svc, ctx.cred["claude"].account)
-    except Exception:
-        pass
-    if home.exists():
-        import shutil
-        try:
-            shutil.rmtree(home, ignore_errors=True)
-        except Exception:
-            pass
-        return True
-    return False
+    pids = []
+    if email:
+        pids = [r["pid"] for r in session_mod.active_sessions(ctx.data_dir, "claude")
+                if r.get("email") == email and isinstance(r.get("pid"), int)]
+    if pids:
+        retired = state.data["tools"]["claude"].setdefault("retired_homes", [])
+        retired[:] = [r for r in retired if r.get("id") != home_id]
+        retired.append({"id": home_id, "pids": pids})
+        return False
+    home = ctx.data_dir / "clh" / home_id
+    existed = home.exists()
+    _delete_home(ctx, home)
+    return existed
 
 
 def gc_retired(ctx: Context, state: "State") -> int:
-    """Remove homes that were deferred by retire() once their sessions have ended.
+    """Remove deferred folders whose sessions have all exited. Returns how many were removed.
 
-    Returns the count of homes actually removed.
+    The caller holds the store lock and saves ``state``.
     """
-    pending = list(state.data.get("_retired_homes") or [])
-    if not pending:
+    from . import session as session_mod
+    retired = state.data["tools"]["claude"].get("retired_homes") or []
+    if not retired:
         return 0
-    removed = 0
-    still_pending = []
-    for home_id in pending:
-        if retire(ctx, state, home_id):
-            removed += 1
-        else:
-            still_pending.append(home_id)
-    if still_pending:
-        state.data["_retired_homes"] = still_pending
+    keep, removed = [], 0
+    for entry in retired:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            continue
+        if any(session_mod._alive(pid) for pid in entry.get("pids") or []):
+            keep.append(entry)
+            continue
+        _delete_home(ctx, ctx.data_dir / "clh" / entry["id"])
+        removed += 1
+    if keep:
+        state.data["tools"]["claude"]["retired_homes"] = keep
     else:
-        state.data.pop("_retired_homes", None)
+        state.data["tools"]["claude"].pop("retired_homes", None)
     return removed

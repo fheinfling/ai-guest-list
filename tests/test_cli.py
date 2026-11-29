@@ -139,24 +139,24 @@ def test_remove_path(isolated, capsys):
 
 
 def test_keychain_error_is_friendly(isolated, monkeypatch, capsys):
-    """A keychain failure surfaces as a friendly stderr line, not a traceback.
-
-    (Claude still uses the keychain for its snapshots; codex uses on-disk homes.)
-    """
+    """A keychain failure surfaces as a friendly stderr line, not a traceback."""
+    from acctsw import claudeauth
     from acctsw.keychain import KeychainError
-    from tests.conftest import make_claude_blob
-    isolated.cred["claude"].set_live(make_claude_blob())
-    from acctsw import usage
-    monkeypatch.setattr(usage, "claude_user_agent", lambda *_: "claude-code/fake")
-    monkeypatch.setattr(usage, "_default_get", lambda *_:
-                        (200, '{"account":{"email":"c@x.com"}}'))
 
     def boom(*a, **k):
         raise KeychainError("security: boom")
-    monkeypatch.setattr(isolated.keychain, "set", boom)
-    rc = cli.main(["add", "claude", "--email", "c@x.com"])
+    monkeypatch.setattr(claudeauth, "login", boom)
+    rc = cli.main(["add", "claude"])
     assert rc == cli.EXIT_ERR
     assert "acctsw:" in capsys.readouterr().err
+
+
+def test_add_claude_signs_in_instead_of_importing_a_login(isolated, monkeypatch):
+    from acctsw import claudeseat
+    calls = []
+    monkeypatch.setattr(claudeseat, "signin", lambda ctx, **kw: calls.append(kw) or 0)
+    assert cli.main(["add", "claude", "--name", "Work"]) == 0
+    assert calls == [{"name": "Work"}]
 
 
 def test_ctrl_c_exits_cleanly(isolated, monkeypatch, capsys):

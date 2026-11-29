@@ -71,6 +71,44 @@ def _start_keep_warm(ctx: Context) -> None:
                                             type(exc).__name__)
 
 
+_AUTH_REFRESH_LOCK = threading.Lock()
+AUTH_REFRESH_S = 900   # how often each Claude seat's `claude auth status` is re-read
+
+
+def _auth_refresh_due(seat: dict, at) -> bool:
+    checked = parse_iso(((seat.get("auth") or {}).get("checked_at")))
+    return checked is None or (at - checked).total_seconds() >= AUTH_REFRESH_S
+
+
+def _start_auth_refresh(ctx: Context) -> None:
+    """Re-read sign-in state and plan for Claude seats whose last check is old, in one background
+    worker (`claude auth status` is a subprocess; never under the store lock, never on the UI)."""
+    if not _AUTH_REFRESH_LOCK.acquire(blocking=False):
+        return
+    due = [email for email, seat in ctx.load_state().accounts("claude").items()
+           if _auth_refresh_due(seat, now())]
+    if not due:
+        _AUTH_REFRESH_LOCK.release()
+        return
+
+    def worker():
+        from . import claudeseat
+        try:
+            for email in due:
+                try:
+                    claudeseat.refresh_auth_status(ctx, email)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Claude auth refresh failed (%s)",
+                                                        type(exc).__name__)
+        finally:
+            _AUTH_REFRESH_LOCK.release()
+
+    try:
+        threading.Thread(target=worker, name="claude-auth-refresh", daemon=True).start()
+    except Exception:
+        _AUTH_REFRESH_LOCK.release()
+
+
 KEY_ACTIONS = {"key_add", "key_remove", "key_validate", "key_prove", "models_list", "answer_key_switch",
                "key_terminal", "end_pinned_session"}
 
@@ -755,6 +793,7 @@ def handle(ctx: Context, message: dict) -> dict[str, Any]:
             )
             if want_claude:
                 _start_keep_warm(ctx)
+                _start_auth_refresh(ctx)
                 # Collect local status-line recordings and store them into state so the UI
                 # reflects the most recent live readings without network calls.
                 try:
@@ -781,6 +820,14 @@ def handle(ctx: Context, message: dict) -> dict[str, Any]:
                 if _random.random() < 0.1:
                     try:
                         claudeusage.gc(ctx)
+                    except Exception:
+                        pass
+                    try:
+                        from . import claudeseat
+                        with ctx.locked():
+                            st = ctx.load_state()
+                            if claudeseat.gc_retired(ctx, st):
+                                st.save()
                     except Exception:
                         pass
             handoff = _auto_switch_after_usage(ctx, summary)
