@@ -41,8 +41,11 @@
   Codex via `codex resume`. You can also move a session to any seat by hand.
 - **Work and personal stay apart.** Moving between a Team/Business seat and a personal one asks
   first, every time, unless you turn that off.
-- **Paid fallback on your terms.** Add an OpenAI, Anthropic, OpenRouter or Langdock key as a seat.
-  It's off by default, asks before each use and one switch stops it. It does not cap your spend.
+- **API keys as seats.** Add an OpenAI, Anthropic, OpenRouter or Langdock key (or any
+  Responses-API endpoint) and it drives Codex or Claude Code at pay-per-token rates: as a fallback
+  when every subscription is resting, or pinned to one terminal on purpose, e.g. a specific model or
+  Langdock's EU route (`cx --key <seat>`). Paid use is off by default, asks before it starts and one
+  switch stops it. It does not cap your spend.
 - **Claude Code and Codex stay up to date.** Every six hours the app updates each CLI through the
   installer it came from (Homebrew or a global npm install), and idle sessions restart onto the new
   version, resuming the conversation. Turn it off with **update claude & codex** in settings.
