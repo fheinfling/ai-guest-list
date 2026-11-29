@@ -10,26 +10,6 @@
   ]
  },
  {
-  "label": "permanent setting: in_place_switch forced False",
-  "file": "acctsw/state.py",
-  "old": "    \"in_place_switch\": True,\n",
-  "new": "    \"in_place_switch\": False,\n",
-  "test": [
-   "tests/test_state.py::test_load_forces_permanent_settings_and_saves_them_for_older_engines[in_place_switch]",
-   "tests/test_state.py::test_empty_has_all_permanent_settings_enabled"
-  ]
- },
- {
-  "label": "permanent setting: in_place_cross_tier forced False",
-  "file": "acctsw/state.py",
-  "old": "    \"in_place_cross_tier\": True,\n",
-  "new": "    \"in_place_cross_tier\": False,\n",
-  "test": [
-   "tests/test_state.py::test_load_forces_permanent_settings_and_saves_them_for_older_engines[in_place_cross_tier]",
-   "tests/test_state.py::test_empty_has_all_permanent_settings_enabled"
-  ]
- },
- {
   "label": "permanent setting: keep_warm forced False",
   "file": "acctsw/state.py",
   "old": "    \"keep_warm\": True,\n",

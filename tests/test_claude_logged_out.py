@@ -153,7 +153,7 @@ def test_seat_without_a_usable_login_takes_the_dead_seat_hop(ctx, damage):
                     ctx.keychain.delete(ctx.keychain_service, ctx.snapshot_key("claude", "a@test"))
             assert output(BANNER)
             return 1
-        assert argv == ["claude", "--resume", "s1"]
+        assert argv == ["claude", "--resume", "s1", "continue"]
         return 0
 
     def get(url, headers, timeout):   # only seat a's snapshot token is revoked

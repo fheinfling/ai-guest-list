@@ -114,7 +114,7 @@ from acctsw.errors import EngineTooOld
 
 
 @pytest.mark.parametrize("key", [
-    "engine_restart", "in_place_switch", "in_place_cross_tier", "keep_warm", "notify",
+    "engine_restart", "keep_warm", "notify",
 ])
 def test_load_forces_permanent_settings_and_saves_them_for_older_engines(tmp_path, key):
     path = tmp_path / "state.json"
@@ -133,7 +133,7 @@ def test_load_forces_permanent_settings_and_saves_them_for_older_engines(tmp_pat
 
 def test_empty_has_all_permanent_settings_enabled(tmp_path):
     for data in (state_mod._empty(), State(path=tmp_path / "direct.json").data):
-        for key in ("engine_restart", "in_place_switch", "in_place_cross_tier", "keep_warm", "notify"):
+        for key in ("engine_restart", "keep_warm", "notify"):
             assert data["settings"][key] is True
 
 

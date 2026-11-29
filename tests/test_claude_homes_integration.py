@@ -74,7 +74,7 @@ def test_two_concurrent_supervisors_and_hop_preserve_each_others_items_and_resum
             transcript.write_text(json.dumps({"sessionId": "ours", "cwd": os.getcwd()}) + "\n")
             assert output(b"5-hour limit reached\n"), (messages, ctx.load_state().accounts("claude"))
             return 1
-        assert argv[-2:] == ["--resume", "ours"]
+        assert argv[-3:-1] == ["--resume", "ours"]
         assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
         return 0
     def get(url, headers, timeout):
@@ -183,7 +183,7 @@ def test_resume_forms_hop_to_the_exact_changed_transcript(ctx, args):
             (root / "other-cwd.jsonl").write_text(json.dumps({"sessionId": "other", "cwd": "/other"}) + "\n")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", "our-id"]
+        assert argv == ["claude", "--resume", "our-id", "continue"]
         assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
@@ -230,7 +230,7 @@ def test_postexit_hop_resolves_continue_session_and_saves_settings(ctx):
             value["mcpServers"] = {"added": {"command": "run"}}
             config.write_text(json.dumps(value))
             return 3
-        assert argv == ["claude", "--resume", "our-id"]
+        assert argv == ["claude", "--resume", "our-id", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", ["--continue"], spawn=spawn, get=get) == 0
@@ -331,7 +331,7 @@ def test_a_known_session_id_cannot_be_replaced_by_another_tabs_transcript(ctx, a
             (root / "other.jsonl").write_text(json.dumps({"sessionId": "other", "cwd": os.getcwd()}) + "\n")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", "ours"]
+        assert argv == ["claude", "--resume", "ours", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", args, spawn=spawn, get=get) == 0
@@ -434,7 +434,7 @@ def test_resume_picker_and_equal_signs_preserve_the_selected_session(ctx, args, 
             (root / "picked.jsonl").write_text(json.dumps({"sessionId": "picked", "cwd": os.getcwd()}) + "\n")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", expected]
+        assert argv == ["claude", "--resume", expected, "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", args, spawn=spawn, get=get) == 0
@@ -485,7 +485,7 @@ def test_continue_session_is_pinned_before_later_tabs_append_after_exit(ctx, mon
             (root / "ours.jsonl").write_text(json.dumps({"sessionId": "ours", "cwd": os.getcwd()}) + "\n")
             race["exited"] = True
             return 3
-        assert argv == ["claude", "--resume", "ours"]
+        assert argv == ["claude", "--resume", "ours", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", ["--continue"], spawn=spawn, get=get) == 0

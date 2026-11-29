@@ -12,7 +12,7 @@ Holds only metadata — NEVER credentials (those live in the Keychain). Shape::
       "settings": {"auto_switch": true, "notify": true,
                    "restart_app": false, "supervise_shell": true, "engine_restart": true,
                    "theme": "light", "confirm_key_switch": true, "key_fallback": false,
-                   "in_place_switch": true, "in_place_cross_tier": true, "update_tools": true},
+                   "update_tools": true},
       "engine": {"last_writer": "<version>", "newest_writer": "<version>",
                  "min_writer": "<version>"}
     }
@@ -109,10 +109,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "theme": "light",         # the design default
     "confirm_key_switch": True,  # consent for each hop onto metered API usage
     "key_fallback": False,    # metered seats must be explicitly opted into
-    "in_place_switch": True,  # move a running claude between seats without restarting it
     "keep_warm": True,        # let Claude Code renew idle parked seats before access expires
     "crossing_auto": False,   # business<->personal switches happen without asking each time
-    "in_place_cross_tier": True,  # ...also between plan tiers (Max/Pro/Team): models may differ
     "update_tools": True,     # install CLI updates; idle supervisors resume on the new binary
     "engine_restart": True,   # an idle session restarts itself onto a newer engine and resumes
 }
@@ -121,8 +119,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 # Keep writing the keys so OLDER engines still running in terminals read the same values.
 FORCED_SETTINGS = {
     "engine_restart": True,
-    "in_place_switch": True,
-    "in_place_cross_tier": True,
     "keep_warm": True,
     "notify": True,
 }
@@ -159,8 +155,15 @@ class State:
         data.setdefault("keys", {})
         settings = dict(DEFAULT_SETTINGS)
         settings.update(data.get("settings") or {})
+        # Drop settings that only existed for the removed in-place proxy.
+        settings.pop("in_place_switch", None)
+        settings.pop("in_place_cross_tier", None)
         settings.update(FORCED_SETTINGS)
         data["settings"] = settings
+        # Drop per-tool proxy-only state that may still exist in older store files.
+        for t in TOOLS:
+            data["tools"][t].pop("tier_approvals", None)
+            data["tools"][t].pop("tier_requests", None)
         return cls(path=path, data=data)
 
     def save(self) -> None:
