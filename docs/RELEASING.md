@@ -138,8 +138,9 @@ under Notes.
 - **Bundle content gate.** `scripts/release-bundle.py scan` (run by PR CI on every build and by
   the release build before signing) refuses CPython test suites (excluded in `setup.py`) and
   any PEM private-key block, in loose files or inside archives.
-- **README screenshots.** Regenerate with `.venv/bin/python scripts/screenshots.py` whenever the
-  popover or settings view changes (and check the version in the settings footer). It seeds sample
+- **README screenshots.** Regenerate with `.venv/bin/python scripts/screenshots.py` and the demo
+  GIF with `.venv/bin/python scripts/demo_gif.py` whenever the popover or settings view changes
+  (and check the version in the settings footer). It seeds sample
   seats, runs them through the real engine, and shoots the real web UI — so the images can't drift
   from the app. They had: the shots advertised a "save credit" toggle for months after the feature
   was removed, captioned with a savings number the code itself disproved.
