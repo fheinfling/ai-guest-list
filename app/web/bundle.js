@@ -916,8 +916,9 @@ function rowDetails(tool, seat, peers, openDetails, state, nameEdits) {
   else {
     const fetched = seat.usage_fetched_at || seat.usage?.fetched_at || "";
     rows = "";
+    const noReadingMsg = tool === "claude" ? "reads usage while a session runs" : "no reading yet";
     if (signedOut(seat)) rows += '<dt>status</dt><dd>signed out; sign in to see usage</dd>';
-    else rows += seatWindows(seat).map((w) => `<dt>${w.label}</dt><dd>${w.left == null ? "no reading yet" : `${seat.usage_stale ? "~" : ""}${w.left}% left`}${w.reset ? ` · resets <time datetime="${esc(w.reset)}">${esc(detailClock(w.reset))}</time> (${timed(w.reset, "in")})` : ""}</dd>`).join("");
+    else rows += seatWindows(seat).map((w) => `<dt>${w.label}</dt><dd>${w.left == null ? noReadingMsg : `${seat.usage_stale ? "~" : ""}${w.left}% left`}${w.reset ? ` · resets <time datetime="${esc(w.reset)}">${esc(detailClock(w.reset))}</time> (${timed(w.reset, "in")})` : ""}</dd>`).join("");
     const action = limitedSeat(seat) || (!isActive(seat) && !signedOut(seat) && !usable(seat)) ? seatAction(tool, seat, "switch") : "";
     if (action) rows += `<dt>action</dt><dd>${action}</dd>`;
     rows = seatNameGroup(state, tool, seat, nameEdits) + detailGroup("usage", rows + `<dt class="sr-only">updated</dt><dd class="detail-note">${seat.usage_stale ? "last known reading; " : ""}<span data-usage-at="${esc(fetched)}">${fmtUsageAge(fetched)}</span></dd>`);
@@ -998,7 +999,7 @@ function toolBlock(p, state, pending, openDetails, nameEdits) {
     const name = `<div class="now-seat">${nameButton(p.tool, s, p.seats, openDetails)}${active ? '<span class="tag">on now</span>' : ""}</div>`;
     if (attention) head = `<div class="now">${name}</div>`;
     else if (limited) head = `<div class="now">${name}<span class="fig fig--time">${back ? backText(s, "") : "—"}</span><span class="fig-l">${back ? "until back" : "limited"}</span></div><div class="meta limited-meta"><span>${[esc(seatMetadata(s)), `limited${t && back && !resetIsPast(back) ? `, ${t.label} refills ${refillClock(back)}` : ""}`].filter(Boolean).join(" · ")}</span>${secondary}</div>`;
-    else head = `<div class="now">${name}<span class="fig">${t?.left == null ? "—" : `${s.usage_stale ? "~" : ""}${t.left}<small>%</small>`}</span><span class="fig-l">${t?.left == null ? "no reading yet" : `of ${t.label} left`}</span></div>
+    else head = `<div class="now">${name}<span class="fig">${t?.left == null ? "—" : `${s.usage_stale ? "~" : ""}${t.left}<small>%</small>`}</span><span class="fig-l">${t?.left == null ? (p.tool === "claude" ? "reads usage while a session runs" : "no reading yet") : `of ${t.label} left`}</span></div>
       ${t?.left != null ? `<div class="bar" role="img" aria-label="${s.usage_stale ? "last known: " : ""}${t.left}% of the ${t.label} window left"><i style="width:${t.left}%"></i></div>` : ""}
       ${metadata || secondary ? `<div class="meta">${metadata ? `<span>${metadata}</span>` : ""}${secondary}</div>` : ""}`;
     head += rowDetails(p.tool, s, p.seats, openDetails, state, nameEdits);

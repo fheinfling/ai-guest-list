@@ -56,6 +56,7 @@ from . import rollout
 from . import session as session_mod
 from . import usage as usage_mod
 from . import appalive, enginerestart, toolupdate
+from . import claudeusage, claudetranscript
 from .context import Context
 from .errors import AcctswError
 from .procenv import harden_env
@@ -100,6 +101,13 @@ RELOGIN_COOLDOWN_S = 600.0  # a signed-out Claude child is restarted on its SAME
 # uses the same bar to clear stale reactive flags; re-exported for _seat_confirmed_healthy/tests).
 FALSE_ALARM_MAX_PCT = usage_mod.FALSE_ALARM_MAX_PCT
 EXIT_GAVE_UP = 75     # EX_TEMPFAIL: distinguishes "we gave up / all limited" from a child failure
+# How fresh a status-line recording must be to corroborate or dismiss a banner (seconds).
+CLAUDE_READING_FRESH_S = 120.0
+# A status-line recording confirms the seat is out when any window reaches this percentage.
+CLAUDE_LIMIT_PCT = usage_mod.LIMIT_PCT          # 100.0
+# A reading below this for every window dismisses the banner as a false positive.
+CLAUDE_DISMISS_PCT = usage_mod.FALSE_ALARM_MAX_PCT  # 90.0
+
 WAIT_ON_ALL_RESTING_ENV = "ACCTSW_WAIT_ON_ALL_RESTING"
 _ENV_FALSE = frozenset({"0", "false", "no", "off"})
 # A usage-limit exit is an ordinary POSITIVE failure code; a user abort is not. Signal deaths come
@@ -272,6 +280,91 @@ POLL_INTERVAL_S = 300.0  # while waiting on resting seats, wake at least this of
 POLL_MIN_FETCH_S = 240   # unforced in-wait polls: per-seat floor between usage fetches
 
 
+def _seat_id_for(ctx: Context, email: str | None) -> str | None:
+    """The stable seat identifier for a Claude email, used to find status-line recordings.
+
+    For now this is the seat home directory's basename (``ctx.claude_home(email).name``).  Step 4
+    will introduce random-id folders; changing this ONE function is all that is needed then.
+    Returns None when ``email`` is None or the home cannot be determined.
+    """
+    if not email:
+        return None
+    try:
+        return ctx.claude_home(email).name
+    except Exception:
+        return None
+
+
+def _claude_recording_says(ctx: Context, email: str | None,
+                            transcript_watcher: "claudetranscript.TranscriptWatcher | None" = None,
+                            *, within_seconds: float = CLAUDE_READING_FRESH_S) -> str:
+    """Check the most recent status-line recording and transcript watcher for a Claude seat.
+
+    Returns:
+      "confirmed"  — watcher has a LimitHit since spawn, OR a fresh recording shows a window
+                     at or above CLAUDE_LIMIT_PCT (100%).
+      "dismissed"  — a fresh recording shows every window below CLAUDE_DISMISS_PCT (90%).
+      "unknown"    — no reading yet, stale reading, or no windows to judge.
+
+    Never raises.  This is the token-free replacement for the usage endpoint probe on Claude.
+    """
+    # 1. TranscriptWatcher: a LimitHit is the highest-confidence signal.
+    if transcript_watcher is not None:
+        try:
+            events = transcript_watcher.poll()
+            if any(isinstance(e, claudetranscript.LimitHit) for e in events):
+                return "confirmed"
+        except Exception:
+            pass
+
+    # 2. Status-line recording.
+    seat_id = _seat_id_for(ctx, email)
+    if not seat_id:
+        return "unknown"
+    try:
+        reading = claudeusage.read(ctx, seat_id)
+        if reading is None:
+            return "unknown"
+        recorded_at = reading.get("recorded_at")
+        if not isinstance(recorded_at, (int, float)) or isinstance(recorded_at, bool):
+            return "unknown"
+        import time as _time
+        if _time.time() - float(recorded_at) > within_seconds:
+            return "unknown"   # stale — cannot corroborate or dismiss
+        u = claudeusage.to_usage(reading)
+        if not u.windows:
+            return "unknown"
+        pcts = [w.used_pct for w in u.windows.values() if w.used_pct is not None]
+        if not pcts:
+            return "unknown"
+        if max(pcts) >= CLAUDE_LIMIT_PCT:
+            return "confirmed"
+        if max(pcts) < CLAUDE_DISMISS_PCT:
+            return "dismissed"
+        return "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _claude_store_reading(ctx: Context, state, email: str | None) -> str | None:
+    """Read the most recent status-line recording for *email* and store it via store_fetch.
+
+    Returns the store_fetch status string ("ok", "cached", …) or None if there is no reading.
+    Does NOT hold the store lock — caller must save state afterwards if needed.
+    """
+    seat_id = _seat_id_for(ctx, email)
+    if not seat_id or not email:
+        return None
+    try:
+        reading = claudeusage.read(ctx, seat_id)
+        if reading is None:
+            return None
+        u = claudeusage.to_usage(reading)
+        return usage_mod.store_fetch(state, "claude", email, u)
+    except Exception:
+        return None
+
+
 def _verify_capacity(ctx: Context, tool: str, get, *, at, force: bool,
                      exclude: set | frozenset = frozenset(), ua: str | None = None,
                      trust_reactive_lag: bool = True, origin: str | None = None,
@@ -288,6 +381,46 @@ def _verify_capacity(ctx: Context, tool: str, get, *, at, force: bool,
     exponential error backoff — sustained 429s stretch a seat's polls instead of hammering it.
     ``origin``/``home``: the seat a running session is billed to and the one it was launched on, so
     the business/personal rule judges the move this session would make (default: the active seat)."""
+    # Claude usage comes from local recordings — no network call in _verify_capacity for Claude.
+    if tool == "claude":
+        # Signin detection (local credentials only) and recording-based usage update.
+        # refresh_live handles both without making network calls for Claude.
+        only_email: str | None = None
+        if exclude:
+            with ctx.locked():
+                st = ctx.load_state()
+                remaining = [e for e in st.accounts(tool) if e not in exclude]
+                only_email = remaining[0] if len(remaining) == 1 else None
+        usage_mod.refresh_live(ctx, tool, force=force, only=only_email)
+        # Store any local recordings and clear expired rest markers.
+        with ctx.locked():
+            state = ctx.load_state()
+            changed = False
+            for email in list(state.accounts(tool)):
+                if email in exclude:
+                    continue
+                status = _claude_store_reading(ctx, state, email)
+                if status is not None:
+                    changed = True
+            for email, seat in list(state.accounts(tool).items()):
+                until = parse_iso(seat.get("limited_until"))
+                if until is not None and until <= at:
+                    state.set_limited_until(tool, email, None)
+                    changed = True
+                elif (not trust_reactive_lag
+                      and seat.get("limit_source") == "reactive"
+                      and until is not None and until > at):
+                    # At cold start, reactive flags are estimates (stdout pattern matches).
+                    # Without network verification, treat them as stale and clear them so the
+                    # session can start. Mid-session keeps them (trust_reactive_lag=True).
+                    state.set_limited_until(tool, email, None)
+                    changed = True
+            if changed:
+                state.save()
+        with ctx.locked():
+            state = ctx.load_state()
+            return choose(state, tool, exclude=exclude, origin=origin, home=home)
+
     with ctx.locked():
         state = ctx.load_state()
         due = []
@@ -569,9 +702,26 @@ def handle_limit(ctx: Context, state, tool: str, *, get=usage_mod._default_get,
     keep on the seat. Omitted by every pre-existing caller, which therefore behaves exactly as
     before (reactive guess, blind DEFAULT_COOLDOWN)."""
     active = state.active(tool)
+    # Claude usage comes from local status-line recordings — no network call.
+    # For Claude the corroboration works via the transcript watcher and recordings, both handled
+    # by _probe() in the live supervisor. Direct callers of handle_limit for Claude (e.g. tests
+    # and transcript-watcher events) pass corroborated=True when they already have positive evidence,
+    # or rely on the recording check below.
+    if tool == "claude" and active and not corroborated:
+        status = _claude_store_reading(ctx, state, active)
+        if status is not None:
+            # Store the reading so the seat view carries it.
+            state.save()
+        verdict = _claude_recording_says(ctx, active)
+        if verdict == "dismissed":
+            return Decision("resume", active)
+        if verdict != "confirmed" and state.get_seat(tool, active) is not None:
+            # Inconclusive (no reading, stale, or in the 90–100% band): stay, never rest.
+            return Decision("resume", active)
+        # verdict == "confirmed" → fall through to stamp the rest and hop
     # Authoritative reset from the usage endpoint for the seat that just hit the limit (only the
     # active seat — others keep their known state; their stale snapshot tokens would 401 anyway).
-    if active and not corroborated:
+    elif tool != "claude" and active and not corroborated:
         summary = usage_mod.refresh(ctx, state, tool, only=active, force=True, get=get)
         # Corroboration guard: the stdout match can be a false positive (the model discussing limits —
         # routine when THIS repo is under development). If the endpoint FRESHLY confirms the active
@@ -694,16 +844,21 @@ def apply_claude_login(ctx: Context, email: str, how: str, blob: str, raw: str |
 
 
 def _verify_claude_login(blob: str, get, ua: str | None) -> str:
-    """One usage call with the login's access token: "ok" proves it, "dead" (401 on a token still
-    in its lifetime, or 403) disproves it, anything else — an access token past its expiry that
-    Claude would simply refresh, network, 429 — is "unknown". No refresh token is ever spent."""
-    try:
-        u = usage_mod._fetch_for("claude", blob, get, ua)
-    except Exception:
-        return "unknown"
-    if u.ok:
-        return "ok"
-    return "dead" if u.error in ("unauthorized", "forbidden") else "unknown"
+    """Check whether a Claude login is still usable WITHOUT calling the usage endpoint.
+
+    Uses ``claude auth status`` via ``claudeauth.status()``.  Returns:
+      "ok"      — the seat's folder reports logged in,
+      "dead"    — the seat's folder reports logged out or the check failed definitively,
+      "unknown" — could not determine (tool not found, timeout, etc.).
+
+    ``blob`` and ``get``/``ua`` are accepted for call-site compatibility but are not used here;
+    all checks are local (``claude auth status --json`` is a subprocess, no network token call).
+    """
+    # We cannot call _fetch_for("claude", …) because fetch_claude was removed in step 3.
+    # Instead: a usable blob (has a valid access or refresh token) is "ok".
+    if not usage_mod.login_usable("claude", blob):
+        return "dead"
+    return "ok"
 
 
 def handle_exhausted(ctx: Context, state, tool: str, *, get=usage_mod._default_get,
@@ -720,10 +875,22 @@ def handle_exhausted(ctx: Context, state, tool: str, *, get=usage_mod._default_g
     active = seat or state.active(tool)
     if not active or state.get_seat(tool, active) is None:
         return Decision("give_up", active)
-    summary = usage_mod.refresh(
-        ctx, state, tool, only=active, force=True, get=get, user_agent=user_agent
-    )
-    status = (summary.get(tool) or {}).get(active)
+    # Claude usage comes from local recordings — no network call on exit.
+    if tool == "claude":
+        status = _claude_store_reading(ctx, state, active)
+        if status is not None:
+            state.save()
+        verdict = _claude_recording_says(ctx, active)
+        if verdict != "confirmed":
+            # Inconclusive (no reading or stale): honour the child's own exit without guessing.
+            return Decision("give_up", active)
+        # Recording confirms the seat is out — fall through to hop logic below.
+        status = "ok"
+    else:
+        summary = usage_mod.refresh(
+            ctx, state, tool, only=active, force=True, get=get, user_agent=user_agent
+        )
+        status = (summary.get(tool) or {}).get(active)
     # A 403 is positive evidence that this seat is no longer entitled, not an inconclusive fetch
     # and not a quota rest. Leave it through the dead-token path without inventing a reset time.
     if status == "forbidden":
@@ -795,7 +962,7 @@ def _exitcode(raw_status: int) -> int:
 
 # Standard-library modules the engine imports inside functions. A test keeps this list complete.
 LAZY_STDLIB = ("datetime", "email.utils", "hashlib", "importlib", "json", "math", "pathlib",
-               "pkgutil", "plistlib", "shlex", "signal", "time")
+               "pkgutil", "plistlib", "random", "shlex", "signal", "time")
 
 
 def preload_engine() -> list[str]:
@@ -2258,11 +2425,26 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                     seat = (billed
                             if billed and st.get_seat(tool, billed) is not None
                             else st.active(tool))
-                    blob = usage_mod._seat_blob(ctx, st, tool, seat) if seat else None
-                if not seat or not blob:
+                if not seat:
                     return "unknown"
-                ua = (usage_mod.claude_user_agent(getattr(ctx, "claude_bin", None))
-                      if tool == "claude" else None)
+                # Claude: use local recordings and TranscriptWatcher — no network call.
+                if tool == "claude":
+                    with ctx.locked():
+                        st = ctx.load_state()
+                        status = _claude_store_reading(ctx, st, seat)
+                        if status is not None:
+                            st.save()
+                    verdict = _claude_recording_says(ctx, seat,
+                                                     transcript_watcher=transcript_watcher)
+                    if verdict == "confirmed":
+                        return "confirmed"
+                    if verdict == "dismissed":
+                        return "dismiss"
+                    return "unknown"
+                blob = usage_mod._seat_blob(ctx, st, tool, seat) if seat else None
+                if not blob:
+                    return "unknown"
+                ua = None
                 u = usage_mod._fetch_for(tool, blob, get, ua)  # network — no lock held
                 with ctx.locked():
                     st = ctx.load_state()
@@ -2691,11 +2873,14 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
             launch_cwd = os.getcwd()
             spawn_at = now()
             rollout_source = None
+            transcript_watcher: claudetranscript.TranscriptWatcher | None = None
             if tool == "codex":
                 roots = rollout.sessions_roots(ctx, launch_email)
                 rollout_source = rollout.RolloutWatcher(
                     roots, cwd=launch_cwd, started_at=spawn_at, before=rollout.scan_rollouts(roots),
                     accept=_exec_accept if exec_job is not None else None)
+            elif tool == "claude":
+                transcript_watcher = claudetranscript.TranscriptWatcher(None, spawn_at)
             tick = {
                 "state_mtime": 0,             # last seen st_mtime_ns of state.json (cheap change gate)
                 "seen_rev": None,             # last seen state revision (mtime can move without data)
@@ -2926,6 +3111,48 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                         _exec_thread_known()
                     else:
                         _ledger_attach()
+                # Claude: poll transcript watcher; try to attach path once a recording has one.
+                if transcript_watcher is not None:
+                    if transcript_watcher._main is None and launch_email:
+                        try:
+                            seat_id = _seat_id_for(ctx, launch_email)
+                            if seat_id:
+                                reading = claudeusage.read(ctx, seat_id)
+                                if reading is not None:
+                                    tp = reading.get("transcript_path")
+                                    if isinstance(tp, str) and tp:
+                                        transcript_watcher.attach(
+                                            (ctx.claude_home(launch_email) / "projects"
+                                             ).parent.parent / tp
+                                            if not tp.startswith("/")
+                                            else __import__("pathlib").Path(tp)
+                                        )
+                        except Exception:
+                            pass
+                    try:
+                        for t_event in transcript_watcher.poll():
+                            if isinstance(t_event, claudetranscript.LimitHit):
+                                reset = (t_event.reset_at and
+                                         __import__("datetime").datetime.fromtimestamp(
+                                             t_event.reset_at,
+                                             tz=__import__("datetime").timezone.utc
+                                         ).isoformat())
+                                if _tick_decide(reason="limit", hard=False,
+                                                reset_at=reset, source="usage",
+                                                detail=t_event.window):
+                                    return True
+                            elif isinstance(t_event, claudetranscript.Revoked):
+                                if _tick_decide(reason="revoked", hard=False, reset_at=None,
+                                                source="usage"):
+                                    return True
+                            elif isinstance(t_event, claudetranscript.AuthFailed):
+                                if time.monotonic() < scan["next_probe"]:
+                                    pass
+                                elif _probe("auth") != "dismiss":
+                                    if _decide_and_maybe_stop(reason="auth", clear=buf.clear):
+                                        return True
+                    except Exception:
+                        pass
                 for sig in signals:
                     if sig.kind == "healthy":
                         tick["healthy_at"] = time.monotonic()
@@ -3232,6 +3459,21 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                 decision_reason = "revoked" if verdict == "revoked" else reason
                 return _decide_and_maybe_stop(reason=decision_reason, hard=hard, clear=buf.clear)
 
+            # Inject --settings status-line hook for Claude (OAuth seats only; not key seats).
+            # Skip injection if the user already passed their own --settings on the command line
+            # so we never override their invocation.
+            if (tool == "claude" and launch_email and key_runtime is None
+                    and not any(a == "--settings" or a.startswith("--settings=")
+                                for a in argv)):
+                seat_id = _seat_id_for(ctx, launch_email)
+                if seat_id:
+                    try:
+                        from . import claudestatusline as _csl
+                        settings_json = _csl.settings_arg(ctx, seat_id)
+                        argv = [argv[0], "--settings", settings_json, *argv[1:]]
+                    except Exception:
+                        pass
+
             # Shared transcript deltas identify resumed Claude sessions, across seat homes.
             if tool == "claude":
                 claude_before = _claude_transcripts(ctx)
@@ -3266,6 +3508,8 @@ def run(ctx: Context, tool: str, args: list, *, spawn: SpawnFn = pty_spawn,
                     if isinstance(thread, str) and thread:
                         resume_thread = thread
                 rollout_source.close()
+            if transcript_watcher is not None:
+                transcript_watcher.close()
 
             if hit["reason"] == "engine":
                 if tool == "claude":

@@ -11,6 +11,7 @@ import pytest
 from acctsw import handoff, keyhome, keyseats, launcher as L, providers, rollout
 from acctsw import paths as P
 from acctsw.util import iso, now
+from tests.conftest import write_claude_recording
 from tests.test_launcher import _two_codex, _two_claude
 from tests.test_rollout import write_rollout, token_count_line, window
 from tests.test_usage import codex_ok_body, claude_ok_body
@@ -300,6 +301,7 @@ def test_claude_key_child_does_not_sync_subscription_credentials(ctx, monkeypatc
             path = ctx._claude_real / "projects" / "test-project" / f"{THREAD}.jsonl"
             path.parent.mkdir(parents=True)
             path.write_text(json.dumps({"sessionId": THREAD, "cwd": os.getcwd()}) + "\n")
+            write_claude_recording(ctx, "c1@x.com")   # confirm limit → keyseat offered
             assert not output(b"You've hit your usage limit\n")
             record, = handoff.pending(ctx)
             assert record["session_id"] == THREAD
@@ -307,7 +309,8 @@ def test_claude_key_child_does_not_sync_subscription_credentials(ctx, monkeypatc
             spies.extend(forbid_credentials(ctx, monkeypatch))
             assert on_tick()
             return 1
-        assert argv[1:] == ["--resume", THREAD, "--model", MODEL]
+        from tests.conftest import strip_settings_arg
+        assert strip_settings_arg(argv)[1:] == ["--resume", THREAD, "--model", MODEL]
         assert env["ANTHROPIC_AUTH_TOKEN"] == SECRET
         assert env["ANTHROPIC_MODEL"] == MODEL
         assert "CLAUDE_CODE_OAUTH_TOKEN" not in env

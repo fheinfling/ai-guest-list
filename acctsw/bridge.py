@@ -27,6 +27,7 @@ from . import keyprove as keyprove_mod
 from . import paths as P
 from . import pricing as pricing_mod
 from . import providers as providers_mod
+from . import claudeusage
 from . import seatkind
 from . import session as session_mod
 from . import usage as usage_mod
@@ -398,8 +399,10 @@ def _auto_switch_after_usage(ctx: Context, summary: dict[str, Any], *,
             continue
 
         # `refresh_live` has its own stale-result guards and does no network work under the lock.
+        # For Claude, refresh_live returns "cached" (no network call); accept it as healthy.
         candidate_summary = usage_mod.refresh_live(ctx, tool, only=candidate, force=True)
-        if candidate_summary.get(tool, {}).get(candidate) != "ok":
+        _ok_statuses = {"ok", "cached"} if tool == "claude" else {"ok"}
+        if candidate_summary.get(tool, {}).get(candidate) not in _ok_statuses:
             excluded_by_tool.setdefault(tool, {active}).add(candidate)
             return _auto_switch_after_usage(ctx, summary, excluded_by_tool=excluded_by_tool)
 
@@ -447,16 +450,25 @@ def _auto_switch_after_usage(ctx: Context, summary: dict[str, Any], *,
                             and current_active_seat.get("account_id")
                             and current_candidate.get("account_id")
                             and current_active_seat["account_id"] == current_candidate["account_id"])
+            # Claude usage comes from local recordings; there is no network fetch to confirm
+            # fresh windows or authenticate the credential, so skip those checks for Claude.
+            if tool == "claude":
+                candidate_healthy = True
+                stored_cred_ok = True
+            else:
+                candidate_healthy = _stored_usage_is_fresh_and_healthy(current_candidate)
+                stored_cred_ok = ((current_candidate.get("usage") or {}).get("credential_digest")
+                                  == candidate_digest_before)
             if (not state.settings().get("auto_switch", True) or current_active != active
                     or state.data.get("rev") != receipt_rev
                     or session_mod.active_session(ctx.data_dir, tool) is not None
                     or not still_limited or not active_receipt_matches or current_candidate is None
                     or current_candidate.get("added_at") != candidate_added_at
                     or not outgoing_unchanged or not candidate_unchanged
-                    or (current_candidate.get("usage") or {}).get("credential_digest") != candidate_digest_before
+                    or not stored_cred_ok
                     or not distinct or not current_selection.available
                     or current_selection.email != candidate
-                    or not _stored_usage_is_fresh_and_healthy(current_candidate)):
+                    or not candidate_healthy):
                 continue
             if tool == "codex" and ctx.cred[tool].email_of(outgoing_after) != active:
                 continue
@@ -769,6 +781,34 @@ def handle(ctx: Context, message: dict) -> dict[str, Any]:
             )
             if want_claude:
                 _start_keep_warm(ctx)
+                # Collect local status-line recordings and store them into state so the UI
+                # reflects the most recent live readings without network calls.
+                try:
+                    readings = claudeusage.collect(ctx)
+                    if readings:
+                        with ctx.locked():
+                            state = ctx.load_state()
+                            changed = False
+                            for email in list(state.accounts("claude")):
+                                try:
+                                    seat_id = ctx.claude_home(email).name
+                                except Exception:
+                                    continue
+                                u = readings.get(seat_id)
+                                if u is not None:
+                                    usage_mod.store_fetch(state, "claude", email, u)
+                                    changed = True
+                            if changed:
+                                state.save()
+                except Exception:
+                    pass
+                # GC old recordings approximately once every 10 ticks.
+                import random as _random
+                if _random.random() < 0.1:
+                    try:
+                        claudeusage.gc(ctx)
+                    except Exception:
+                        pass
             handoff = _auto_switch_after_usage(ctx, summary)
             return {"ok": True, "refresh": summary, "auto_switch": handoff,
                     "signin_notices": _take_signin_notices(ctx), "state": snapshot_state(ctx)}

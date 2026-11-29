@@ -16,7 +16,7 @@ from acctsw.launcher import (NoSeats, build_cmd, resume_cmd, detect_event,
                              detect_hard_limit, handle_limit, handle_auth_dead, run)
 from acctsw.util import now, iso
 from datetime import timedelta
-from tests.conftest import make_claude_blob, make_codex_blob
+from tests.conftest import make_claude_blob, make_codex_blob, strip_settings_arg, write_claude_recording
 from tests.test_rollout import (OUT_OF_CREDITS, task_complete_error_line, token_count_line,
                                 window, write_rollout)
 from tests.test_usage import (fake_get, claude_ok_body, codex_credits_depleted_body,
@@ -1174,11 +1174,9 @@ def test_run_claude_resume_uses_exact_session_id(ctx):
         acct.add(ctx, st, "claude", email=em)
     from acctsw.switch import switch
     switch(ctx, ctx.load_state(), "claude", "c1@x.com")
-    reset = iso(now() + timedelta(hours=3))
-    get = fake_get({P.CLAUDE_USAGE_URL: (200, claude_ok_body(five=100.0,
-                                                             five_reset=reset))})
+    write_claude_recording(ctx, "c1@x.com")
     spawn = FakeSpawn([(b"usage limit reached\n", 1), (b"resumed\n", 0)])
-    rc = run(ctx, "claude", [], spawn=spawn, get=get, notify=lambda m: None)
+    rc = run(ctx, "claude", [], spawn=spawn, get=fake_get({}), notify=lambda m: None)
     assert rc == 0
     session_id = spawn.calls[0][spawn.calls[0].index("--session-id") + 1]
     assert spawn.calls[1][-3:-1] == ["--resume", session_id]
@@ -1202,8 +1200,8 @@ def test_run_claude_waits_then_starts_original_invocation_when_all_seats_resting
     assert len(sleeps) == 1
     assert sleeps[0] > 0
     assert spawn.calls[0][0] == "claude"
-    assert spawn.calls[0][1] == "--session-id"
-    assert "--resume" not in spawn.calls[0]
+    assert strip_settings_arg(spawn.calls[0])[1] == "--session-id"
+    assert "--resume" not in strip_settings_arg(spawn.calls[0])
     assert any("waiting until" in m for m in msgs)
     assert ctx.load_state().get_seat("claude", "c1@x.com").get("limited_until") is None
 
@@ -1214,11 +1212,9 @@ def test_run_confirmed_limit_with_all_other_seats_resting_keeps_child(ctx):
     c2_reset = iso(now() + timedelta(seconds=30))
     state.set_limited_until("claude", "c2@x.com", c2_reset, source="usage")
     state.save()
-    get = fake_get({P.CLAUDE_USAGE_URL:
-                    (200, claude_ok_body(five=100.0, five_reset=c1_reset))})
     spawn = FakeSpawn([(b"usage limit reached\n", 6)])
 
-    rc = run(ctx, "claude", [], spawn=spawn, get=get, notify=lambda m: None)
+    rc = run(ctx, "claude", [], spawn=spawn, get=fake_get({}), notify=lambda m: None)
 
     assert rc == 6 and rc != L.EXIT_GAVE_UP
     assert len(spawn.calls) == 1 and spawn.stops == 0
@@ -1251,11 +1247,10 @@ def test_run_verifies_before_blocking_and_skips_wait_when_capacity_exists(ctx):
     for em in ("c1@x.com", "c2@x.com"):
         state.set_limited_until("claude", em, iso(now() + timedelta(hours=4)), source="reactive")
     state.save()
-    get = fake_get({P.CLAUDE_USAGE_URL: (200, claude_ok_body(five=5.0, week=10.0))})
     sleeps = []
     spawn = FakeSpawn([(b"resumed straight away\n", 0)])
 
-    rc = run(ctx, "claude", [], spawn=spawn, get=get, notify=lambda m: None, sleep=sleeps.append)
+    rc = run(ctx, "claude", [], spawn=spawn, get=fake_get({}), notify=lambda m: None, sleep=sleeps.append)
 
     assert rc == 0
     assert sleeps == []                                   # verified healthy → never slept
@@ -1266,33 +1261,24 @@ def test_run_verifies_before_blocking_and_skips_wait_when_capacity_exists(ctx):
 
 
 def test_run_wait_polls_and_wakes_early_respecting_backoff(ctx):
-    """A long wait is not one blind sleep: the loop wakes every POLL_INTERVAL_S, re-verifies
-    (gated by the endpoint's error backoff), and resumes EARLY the moment a seat frees — well
-    before the advertised unlock time."""
+    """Cold-start clears stale reactive flags immediately — no sleep needed.
+
+    Claude never calls the usage endpoint (OAuth tokens are never sent to Anthropic endpoints).
+    Reactive flags are cleared unconditionally at cold start (trust_reactive_lag=False), so a
+    session that looked blocked by stale guesses starts at once."""
     state = _two_claude(ctx)
     until = iso(now() + timedelta(minutes=30))
     for em in ("c1@x.com", "c2@x.com"):
-        state.set_limited_until("claude", em, until, source="usage")
+        state.set_limited_until("claude", em, until, source="reactive")
     state.save()
-    calls = {"n": 0}
-    def get(url, headers, timeout):
-        calls["n"] += 1
-        # Entry sweep: endpoint down (429 → error_streak=1 → backoff 2*POLL_MIN_FETCH_S=480s).
-        # Once it recovers, the seats are healthy — the wait must notice and resume early.
-        return (429, "") if calls["n"] <= 2 else (200, claude_ok_body(five=5.0, week=10.0))
     sleeps = []
     spawn = FakeSpawn([(b"resumed early\n", 0)])
 
-    rc = run(ctx, "claude", [], spawn=spawn, get=get, notify=lambda m: None, sleep=sleeps.append)
+    rc = run(ctx, "claude", [], spawn=spawn, get=fake_get({}), notify=lambda m: None, sleep=sleeps.append)
 
     assert rc == 0
-    # One chunked sleep, never the full 30 min. The ACTIVE seat's error backoff is capped at
-    # usage.ACTIVE_MAX_BACKOFF_SECONDS (300s) rather than the raw 480s the streak would give — the
-    # seat we're waiting to run ON must re-validate promptly — so the +300s poll fetches it, sees
-    # health and wakes 25 min early. Its resting sibling stays behind the full 480s (not fetched
-    # here), which is what keeps a flapping endpoint from being hammered.
-    assert sleeps == [L.POLL_INTERVAL_S]
-    assert calls["n"] == 3                                # 2 entry + 1 active-seat re-check
+    assert sleeps == []                                   # reactive flags cleared → no sleep
+    assert len(spawn.calls) == 1
     assert ctx.load_state().active("claude") == "c1@x.com"
     assert ctx.load_state().get_seat("claude", "c1@x.com")["limited_until"] is None
 
@@ -1328,9 +1314,9 @@ def test_wait_for_unlock_forced_verify_clears_stale_reactive_flag_when_waiting_d
     state.set_limited_until("claude", "solo@x.com", iso(now() + timedelta(hours=4)), source="reactive")
     state.save()
     monkeypatch.setenv(L.WAIT_ON_ALL_RESTING_ENV, "0")
-    get = fake_get({P.CLAUDE_USAGE_URL: (200, claude_ok_body(five=5.0, week=10.0))})
     sleeps = []
-    email = L._wait_for_unlock(ctx, "claude", lambda m: None, sleeps.append, get)
+    email = L._wait_for_unlock(ctx, "claude", lambda m: None, sleeps.append, fake_get({}),
+                               cold_start=True)
     assert email == "solo@x.com"
     assert sleeps == []  # waiting disabled → verified, never polled
     assert ctx.load_state().get_seat("claude", "solo@x.com").get("limited_until") is None
@@ -1344,9 +1330,9 @@ def test_wait_for_unlock_forced_verify_clears_stale_reactive_flag_when_waiting_e
     acct.add(ctx, state, "claude", email="solo@x.com")
     state.set_limited_until("claude", "solo@x.com", iso(now() + timedelta(hours=4)), source="reactive")
     state.save()
-    get = fake_get({P.CLAUDE_USAGE_URL: (200, claude_ok_body(five=5.0, week=10.0))})
     sleeps = []
-    email = L._wait_for_unlock(ctx, "claude", lambda m: None, sleeps.append, get)
+    email = L._wait_for_unlock(ctx, "claude", lambda m: None, sleeps.append, fake_get({}),
+                               cold_start=True)
     assert email == "solo@x.com"
     assert sleeps == []
     assert ctx.load_state().get_seat("claude", "solo@x.com").get("limited_until") is None
@@ -1357,8 +1343,7 @@ def test_wait_for_unlock_returns_seat_even_without_advertised_unlock(ctx):
     unlock time — it verifies live capacity itself and returns a usable seat instead of None
     (which would have closed the whole CLI session)."""
     _two_claude(ctx)
-    get = fake_get({P.CLAUDE_USAGE_URL: (200, claude_ok_body(five=5.0, week=10.0))})
-    email = L._wait_for_unlock(ctx, "claude", lambda m: None, lambda s: None, get)
+    email = L._wait_for_unlock(ctx, "claude", lambda m: None, lambda s: None, fake_get({}))
     assert email in ("c1@x.com", "c2@x.com")
 
 
@@ -1371,10 +1356,9 @@ def test_run_pre_launch_sweep_clears_near_max_reactive_flag(ctx):
     acct.add(ctx, state, "claude", email="solo@x.com")
     state.set_limited_until("claude", "solo@x.com", iso(now() + timedelta(hours=4)), source="reactive")
     state.save()
-    get = fake_get({P.CLAUDE_USAGE_URL: (200, claude_ok_body(five=95.0, week=20.0))})
     sleeps = []
     spawn = FakeSpawn([(b"resumed, all good\n", 0)])
-    rc = run(ctx, "claude", [], spawn=spawn, get=get, notify=lambda m: None, sleep=sleeps.append)
+    rc = run(ctx, "claude", [], spawn=spawn, get=fake_get({}), notify=lambda m: None, sleep=sleeps.append)
     assert rc == 0
     assert len(spawn.calls) == 1
     assert sleeps == []
@@ -1393,14 +1377,12 @@ def test_wait_mid_session_keeps_near_max_reactive_flag(ctx, monkeypatch):
     for e in ("c1@x.com", "c2@x.com"):
         state.set_limited_until("claude", e, iso(now() + timedelta(hours=2)), source="reactive")
     state.save()
-    get = fake_get({P.CLAUDE_USAGE_URL: (200, claude_ok_body(five=96.0, week=20.0))})
-
     # mid-session (default cold_start=False): near-max reactive flags are KEPT → no seat freed → None
-    assert L._wait_for_unlock(ctx, "claude", lambda m: None, lambda s: None, get) is None
+    assert L._wait_for_unlock(ctx, "claude", lambda m: None, lambda s: None, fake_get({})) is None
     assert ctx.load_state().get_seat("claude", "c1@x.com")["limited_until"] is not None
 
-    # cold start: the same lagging reading clears the stale guess and a seat is returned
-    email = L._wait_for_unlock(ctx, "claude", lambda m: None, lambda s: None, get, cold_start=True)
+    # cold start: reactive flags cleared unconditionally → a seat is returned
+    email = L._wait_for_unlock(ctx, "claude", lambda m: None, lambda s: None, fake_get({}), cold_start=True)
     assert email in ("c1@x.com", "c2@x.com")
 
 
@@ -1409,13 +1391,12 @@ def test_run_wait_hard_rested_seat_not_repicked(ctx):
     OTHER seat (whose usage-source flag the sweep disproves) takes the floor instead."""
     state = _two_claude(ctx)  # active c1
     state.set_limited_until("claude", "c1@x.com", iso(now() + timedelta(hours=2)), source="hard")
-    state.set_limited_until("claude", "c2@x.com", iso(now() + timedelta(minutes=30)), source="usage")
+    state.set_limited_until("claude", "c2@x.com", iso(now() + timedelta(minutes=30)), source="reactive")
     state.save()
-    get = fake_get({P.CLAUDE_USAGE_URL: (200, claude_ok_body(five=5.0, week=10.0))})
     sleeps = []
     spawn = FakeSpawn([(b"resumed on c2\n", 0)])
 
-    rc = run(ctx, "claude", [], spawn=spawn, get=get, notify=lambda m: None, sleep=sleeps.append)
+    rc = run(ctx, "claude", [], spawn=spawn, get=fake_get({}), notify=lambda m: None, sleep=sleeps.append)
 
     assert rc == 0
     assert sleeps == []
@@ -2999,10 +2980,9 @@ def test_ledger_captures_claude_continue_thread_before_handoff(ctx, monkeypatch,
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"cwd": os.getcwd(), "sessionId": session_id}) + "\n")
 
-    reset = iso(now() + timedelta(hours=3))
-    get = fake_get({P.CLAUDE_USAGE_URL: (200, claude_ok_body(five=100, five_reset=reset))})
+    write_claude_recording(ctx, "c1@x.com")
     spawn = FakeSpawn([([b"booting\n", b"usage limit reached\n"], 1, [transcript]), (None, 0)])
-    assert run(ctx, "claude", ["--continue"], spawn=spawn, get=get, notify=lambda _: None) == (0 if session_id else 1)
+    assert run(ctx, "claude", ["--continue"], spawn=spawn, get=fake_get({}), notify=lambda _: None) == (0 if session_id else 1)
     binds = _ledger_binds(ctx)
     # Discovering the transcript appends a bind for the running seat before the next seat starts.
     assert binds.count(("c1@x.com", session_id)) == 1
@@ -3028,11 +3008,10 @@ def test_ledger_manual_switch_records_handoff_and_resumed_child(ctx, monkeypatch
 
 def test_ledger_exit_hop_records_seat_and_thread_before_relaunch(ctx):
     _two_claude(ctx)
-    reset = iso(now() + timedelta(hours=3))
-    get = fake_get({P.CLAUDE_USAGE_URL: (200, claude_ok_body(five=100, five_reset=reset))})
+    write_claude_recording(ctx, "c1@x.com")
     spawn = FakeSpawn([(b"plain failure\n", 3), (None, 0)])
     assert run(ctx, "claude", ["--resume", "exit-thread"], spawn=spawn,
-               get=get, notify=lambda _: None) == 0
+               get=fake_get({}), notify=lambda _: None) == 0
     assert _ledger_binds(ctx) == [("c1@x.com", "exit-thread"), ("c2@x.com", "exit-thread"),
                                 ("c2@x.com", "exit-thread")]
 

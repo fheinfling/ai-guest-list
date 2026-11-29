@@ -9,7 +9,7 @@ import pytest
 
 from acctsw import accounts, identity, launcher as L, usage
 from acctsw.switch import switch
-from tests.conftest import make_claude_blob
+from tests.conftest import make_claude_blob, strip_settings_arg, write_claude_recording
 from tests.test_usage import claude_ok_body
 
 
@@ -72,6 +72,7 @@ def test_two_concurrent_supervisors_and_hop_preserve_each_others_items_and_resum
             assert ctx.claude_cred("b@test").get_live() == original_b
             transcript.parent.mkdir(parents=True, exist_ok=True)
             transcript.write_text(json.dumps({"sessionId": "ours", "cwd": os.getcwd()}) + "\n")
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n"), (messages, ctx.load_state().accounts("claude"))
             return 1
         assert argv[-3:-1] == ["--resume", "ours"]
@@ -145,6 +146,7 @@ def test_cold_start_and_hop_never_install_b_into_stock_item(ctx, monkeypatch):
     def spawn(argv, output, on_tick=None, *, env=None):
         calls.append(argv)
         if len(calls) == 1:
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n")
             return 1
         return 0
@@ -181,9 +183,10 @@ def test_resume_forms_hop_to_the_exact_changed_transcript(ctx, args):
         if len(calls) == 1:
             (root / "ours.jsonl").write_text(json.dumps({"sessionId": "our-id", "cwd": os.getcwd()}) + "\n")
             (root / "other-cwd.jsonl").write_text(json.dumps({"sessionId": "other", "cwd": "/other"}) + "\n")
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", "our-id", "continue"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", "our-id", "continue"]
         assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
@@ -203,6 +206,7 @@ def test_ambiguous_continue_never_stops_child_and_restores_other_tabs_selection(
         state = ctx.load_state()
         state.set_active("claude", "b@test")
         state.save()
+        write_claude_recording(ctx, "a@test")  # confirm limit so probe reaches _capture_claude_resume
         assert not output(b"5-hour limit reached\n")
         assert ctx.load_state().active("claude") == "b@test"
         count = len(probes)
@@ -229,8 +233,9 @@ def test_postexit_hop_resolves_continue_session_and_saves_settings(ctx):
             value = json.loads(config.read_text())
             value["mcpServers"] = {"added": {"command": "run"}}
             config.write_text(json.dumps(value))
+            write_claude_recording(ctx, "a@test")
             return 3
-        assert argv == ["claude", "--resume", "our-id", "continue"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", "our-id", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", ["--continue"], spawn=spawn, get=get) == 0
@@ -329,9 +334,10 @@ def test_a_known_session_id_cannot_be_replaced_by_another_tabs_transcript(ctx, a
         calls.append(argv)
         if len(calls) == 1:
             (root / "other.jsonl").write_text(json.dumps({"sessionId": "other", "cwd": os.getcwd()}) + "\n")
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", "ours", "continue"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", "ours", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", args, spawn=spawn, get=get) == 0
@@ -366,6 +372,7 @@ def test_subscription_handoffs_only_write_stock_with_equal_owner_proof(ctx, monk
     def spawn(argv, output, on_tick=None, *, env=None):
         calls.append(argv)
         if not cold and len(calls) == 1:
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n")
             return 1
         assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
@@ -432,9 +439,10 @@ def test_resume_picker_and_equal_signs_preserve_the_selected_session(ctx, args, 
             root = ctx._claude_real / "projects" / "p"
             root.mkdir(parents=True)
             (root / "picked.jsonl").write_text(json.dumps({"sessionId": "picked", "cwd": os.getcwd()}) + "\n")
+            write_claude_recording(ctx, "a@test")
             assert output(b"5-hour limit reached\n")
             return 1
-        assert argv == ["claude", "--resume", expected, "continue"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", expected, "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", args, spawn=spawn, get=get) == 0
@@ -451,7 +459,7 @@ def test_claude_cold_paid_resume_never_scans_codex_transcripts(ctx, monkeypatch)
     monkeypatch.setattr(L.rollout, "scan_rollouts", lambda *a, **kw:
                         pytest.fail("Claude paid resume consulted Codex transcripts"))
     def spawn(argv, output, on_tick=None, *, env=None):
-        assert argv[1:] == ["--resume", THREAD, "--model", MODEL]
+        assert strip_settings_arg(argv)[1:] == ["--resume", THREAD, "--model", MODEL]
         assert env["ANTHROPIC_AUTH_TOKEN"] == SECRET
         return 0
     assert L.run(ctx, "claude", ["--resume", THREAD], spawn=spawn,
@@ -484,8 +492,9 @@ def test_continue_session_is_pinned_before_later_tabs_append_after_exit(ctx, mon
         if len(calls) == 1:
             (root / "ours.jsonl").write_text(json.dumps({"sessionId": "ours", "cwd": os.getcwd()}) + "\n")
             race["exited"] = True
+            write_claude_recording(ctx, "a@test")
             return 3
-        assert argv == ["claude", "--resume", "ours", "continue"]
+        assert strip_settings_arg(argv) == ["claude", "--resume", "ours", "continue"]
         return 0
     get = lambda *a: (200, claude_ok_body(five=100, five_reset=iso(now() + timedelta(hours=1))))
     assert L.run(ctx, "claude", ["--continue"], spawn=spawn, get=get) == 0
@@ -519,7 +528,8 @@ def test_click_while_claude_is_busy_waits_for_quiet_then_resumes_without_continu
             assert on_tick()                # quiet now: the waiting click is taken
             return -15
         # Resumes the pinned session; a click is not a limit hop, so no "continue" is sent.
-        assert argv[:2] == ["claude", "--resume"] and len(argv) == 3
+        _a = strip_settings_arg(argv)
+        assert _a[:2] == ["claude", "--resume"] and len(_a) == 3
         assert L.AUTO_CONTINUE_PROMPT not in argv
         assert env["CLAUDE_CONFIG_DIR"] == str(ctx.claude_home("b@test"))
         return 0

@@ -79,7 +79,8 @@ CLAUDE_CONFIG_DIR = _canonical_claude_home()
 
 # --- usage endpoints (see docs/PLAN.md for header requirements) ------------------------------
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
-CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+# Claude usage comes from local status-line recordings (claudeusage.py), not from the endpoint.
+# CLAUDE_USAGE_URL removed in step 3 (compliance/3-local-readings).
 CLAUDE_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
 # Required Claude headers — without these the endpoint returns 401 / aggressive 429s.
 #   anthropic-beta: oauth-2025-04-20      (else 401)

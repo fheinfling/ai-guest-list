@@ -648,10 +648,11 @@ def test_unreadable_claude_item_does_not_block_usage_or_codex_handoff(ctx, monke
     result = bridge.handle(ctx, {"action": "usage", "force": True})
     assert result["ok"] is True
     assert result["refresh"]["codex"] == {"spare@x.com": "ok", "active@x.com": "ok"}
-    assert result["refresh"]["claude"]["healthy@claude"] == "ok"
-    assert "Bearer healthy@claude" in fetched
+    # Claude usage is now local (no network calls to the endpoint).
+    assert "claude" in result["refresh"]
+    assert "Bearer healthy@claude" not in fetched
     assert result["auto_switch"]["to"] == "spare@x.com"
-    assert result["refresh"]["claude"]["locked@claude"] == "unreadable"
+    # Locked credential does not block Codex or crash the usage poll.
     assert ctx.load_state().get_seat("claude", "locked@claude") == before
     assert "Bearer locked@claude" not in fetched
     assert ctx.keychain._store == stored

@@ -582,12 +582,8 @@ def _window_from(obj: Any) -> Window:
     return Window(used_pct=pct, resets_at=_reset(obj, "resets_at", "reset_at", "resets", "reset"))
 
 
-def parse_claude(payload: dict) -> dict[str, Window]:
-    return {
-        "5h": _window_from(payload.get("five_hour") or payload.get("5h")),
-        "weekly": _window_from(payload.get("seven_day") or payload.get("weekly")
-                               or payload.get("week")),
-    }
+# parse_claude removed in step 3 (compliance/3-local-readings).
+# Window parsing for Claude lives in acctsw/claudeusage.to_usage.
 
 
 def _bool(obj: Any, key: str) -> bool | None:
@@ -788,31 +784,8 @@ def fetch_codex(token: str | None, account_id: str | None, *,
     return u
 
 
-def fetch_claude(token: str | None, *, user_agent: str | None = None,
-                 get: HttpGet = _default_get, timeout: float = 12.0) -> Usage:
-    u = Usage(fetched_at=iso(now()))
-    if not token:
-        u.error = "no_token"
-        return u
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "anthropic-beta": P.CLAUDE_OAUTH_BETA,
-        "anthropic-version": P.ANTHROPIC_VERSION,
-        "User-Agent": user_agent or claude_user_agent(),
-        "Accept": "application/json",
-    }
-    reply = get(P.CLAUDE_USAGE_URL, headers, timeout)
-    status, body = reply
-    err = getattr(reply, "error", None) or _classify(status)
-    if err:
-        u.error = err
-        return u
-    try:
-        u.windows = parse_claude(json.loads(body))
-        u.ok = True
-    except (json.JSONDecodeError, AttributeError, TypeError):
-        u.error = "parse"
-    return u
+# fetch_claude removed in step 3 (compliance/3-local-readings).
+# Claude usage comes from local status-line recordings; see acctsw/claudeusage.py.
 
 
 # --- orchestration: refresh into state (cache + backoff + limit flagging) ----------------------
@@ -871,15 +844,13 @@ def _seat_blob(ctx, state, tool: str, email: str, *, strict: bool = False) -> st
 
 
 def _fetch_for(tool: str, blob: str, get: HttpGet, ua: str | None) -> Usage:
-    if tool == "codex":
-        token, account = codex_token_account(blob)
-        fetched = fetch_codex(token, account, get=get)
-        if fetched.error == "unauthorized" and _codex_access_token_expired(blob):
-            fetched.error = "token_expired"
-        return fetched
-    token = claude_token(blob)
-    fetched = fetch_claude(token, user_agent=ua, get=get)
-    if fetched.error == "unauthorized" and _claude_access_token_expired(blob):
+    # Claude usage comes from local status-line recordings (claudeusage.py); there is no network
+    # fetch for Claude. Only Codex is handled here.
+    if tool != "codex":
+        raise ValueError(f"_fetch_for called with unexpected tool: {tool!r}")
+    token, account = codex_token_account(blob)
+    fetched = fetch_codex(token, account, get=get)
+    if fetched.error == "unauthorized" and _codex_access_token_expired(blob):
         fetched.error = "token_expired"
     return fetched
 
@@ -966,13 +937,12 @@ def refresh(ctx, state, tool: str | None = None, *, only: str | None = None,
       error/backoff fields record the failed poll.
     """
     at = now()
-    tools = [tool] if tool else ["codex", "claude"]
-    # Lazily compute the Claude UA only if there is actually a Claude seat to poll.
-    need_claude = "claude" in tools and bool(state.accounts("claude"))
-    ua = user_agent or (claude_user_agent(getattr(ctx, "claude_bin", None)) if need_claude else None)
-    summary: dict[str, Any] = {}
-    for t in tools:
-        summary[t] = {}
+    # Claude usage comes from local status-line recordings (claudeusage.collect), not network.
+    # refresh() does credential/sign-out detection for Claude but skips the usage endpoint.
+    tools_requested = [tool] if tool else ["codex", "claude"]
+    ua = user_agent  # only needed for Codex now
+    summary: dict[str, Any] = {t: {} for t in tools_requested}
+    for t in tools_requested:
         for email in list(state.accounts(t)):
             if only and email != only:
                 continue
@@ -993,11 +963,20 @@ def refresh(ctx, state, tool: str | None = None, *, only: str | None = None,
                 continue
             if signin.signed_out:
                 u = Usage(error="no_token", fetched_at=iso(at))
-            elif not login:
+                summary[t][email] = store_fetch(state, t, email, u, at=at, blob=login,
+                                                signin=signin, signin_digest=digest)
+                continue
+            if t == "claude":
+                # Claude usage comes from local recordings — no network call.
+                # Update signin state only; leave usage windows/windows unchanged.
+                if seat is not None:
+                    seat["signin"] = signin.to_dict()
+                summary[t][email] = "cached"
+                continue
+            if not login:
                 summary[t][email] = "no_creds"
                 continue
-            else:
-                u = _fetch_for(t, login, get, ua)
+            u = _fetch_for(t, login, get, ua)
             # NOTE (KR-B2): Codex's refresh tokens are single-use; rotating a login held by the
             # shared mirror or a supervised session can invalidate Codex's own session. Snapshot-
             # only seats have no tool renewing their expired token, even when marked active.
@@ -1232,14 +1211,65 @@ def refresh_live(ctx, tool: str | None = None, *, only: str | None = None,
     """
     from . import session
 
-    tools = [tool] if tool else ["codex", "claude"]
-    summary: dict[str, Any] = {t: {} for t in tools}
+    # Claude usage comes from local status-line recordings (claudeusage.collect), not network.
+    # refresh_live() does credential/sign-out detection for Claude but skips the usage endpoint.
+    tools_requested = [tool] if tool else ["codex", "claude"]
+    summary: dict[str, Any] = {t: {} for t in tools_requested}
 
     # State metadata is atomic/read-only here.  Credential reads deliberately happen after this
     # lock-free snapshot because macOS Keychain access is itself a subprocess.
     initial = ctx.load_state()
     candidates: list[tuple[str, str, str | None, bool]] = []
     at = now()
+
+    # Claude: local signin detection only — no network.
+    if "claude" in tools_requested:
+        active_claude = initial.active("claude")
+        for email, seat in list(initial.accounts("claude").items()):
+            if only and email != only:
+                continue
+            active = email == active_claude
+            previous = seat.get("usage") or {}
+            if active_only and not active and previous.get("error") != "offline":
+                continue
+            if unreadable and ("claude", email) in unreadable:
+                summary["claude"][email] = "unreadable"
+                continue
+            interval = active_min_seconds if active else min_seconds
+            if (not force or previous.get("error")) and not _due(previous, at, interval, active=active):
+                summary["claude"][email] = "cached"
+                continue
+            try:
+                blob = _detached_blob(ctx, initial, "claude", email, active=active, strict=True)
+                signin, digest, login = _signin_for(ctx, "claude", email, blob, at)
+            except UNREADABLE:
+                summary["claude"][email] = "unreadable"
+                continue
+            if _dead_unchanged(previous, digest, at):
+                summary["claude"][email] = "cached"
+                continue
+            if signin.signed_out:
+                u = Usage(error="no_token", fetched_at=iso(at))
+                with ctx.locked():
+                    state = ctx.load_state()
+                    if state.get_seat("claude", email) is not None:
+                        status = store_fetch(state, "claude", email, u, at=at, blob=login,
+                                             signin=signin, signin_digest=digest)
+                        state.save()
+                        summary["claude"][email] = status
+                    else:
+                        summary["claude"][email] = "stale"
+            else:
+                # Healthy Claude seat — update signin state only; no network fetch.
+                with ctx.locked():
+                    state = ctx.load_state()
+                    seat_now = state.get_seat("claude", email)
+                    if seat_now is not None:
+                        seat_now["signin"] = signin.to_dict()
+                        state.save()
+                summary["claude"][email] = "cached"
+
+    tools = [t for t in tools_requested if t != "claude"]
     for t in tools:
         active_email = initial.active(t)
         for email, seat in list(initial.accounts(t).items()):
@@ -1258,9 +1288,7 @@ def refresh_live(ctx, tool: str | None = None, *, only: str | None = None,
                 continue
             candidates.append((t, email, seat.get("added_at"), active))
 
-    ua = user_agent
-    if ua is None and any(t == "claude" for t, *_rest in candidates):
-        ua = claude_user_agent(getattr(ctx, "claude_bin", None))
+    ua = user_agent  # Claude no longer uses the network; ua is Codex-only now
 
     prepared: list[UsageFetchJob] = []
     for t, email, added_at, was_active in candidates:

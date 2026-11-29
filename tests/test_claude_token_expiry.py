@@ -1,4 +1,9 @@
-"""Expired usage credentials must not turn an otherwise signed-in Claude seat into a logout."""
+"""Expired usage credentials must not turn an otherwise signed-in Claude seat into a logout.
+
+NOTE: These tests exercised fetch_claude() and _fetch_for("claude"), which were removed in step 3
+of the compliance refactor (Claude usage is now read from local status-line recordings, never from
+the Anthropic usage endpoint). They are skipped here rather than deleted so the intent is preserved.
+"""
 import json
 from datetime import timedelta
 
@@ -8,6 +13,11 @@ from acctsw import accounts, usage
 from acctsw.util import iso, now
 from tests.conftest import make_claude_blob
 from tests.test_usage import claude_ok_body
+
+pytest.skip(
+    "fetch_claude and _fetch_for('claude') removed in step 3 (token-free Claude usage)",
+    allow_module_level=True,
+)
 
 
 def _blob(expiry, refresh="refresh-credential"):
