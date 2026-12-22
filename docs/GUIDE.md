@@ -107,11 +107,14 @@ connect through the official tools.
   with another Codex session stay as they are; so do sessions started on older engines, which need
   one manual restart. `acctsw status --json` lists running sessions with a `restart_blocker`
   saying why one hasn't restarted yet. Idle restarts are always enabled, subject to these checks.
-- **Claude Code and Codex stay up to date** — every six hours the app checks each CLI with the
-  installer it came from (a Homebrew cask or formula, or a global npm install) and installs a newer
-  version, then idle sessions restart onto it as above. Claude's native installer already updates
-  itself and is left alone; project-local and `npx` copies are never touched. Updates run quietly
-  in the background, with one notification when a CLI was updated. Turn it off with **update claude &
+- **Claude Code and Codex stay up to date** — every six hours the app checks the official latest
+  versions and, when newer, runs the official installer for CLIs installed in its default locations:
+  `curl -fsSL https://claude.ai/install.sh | bash` for Claude Code and
+  `curl -fsSL https://chatgpt.com/codex/install.sh | sh` for Codex. The app downloads each script
+  fully before running it, never edits your shell profile, and verifies the installed version
+  before notifying you. Idle sessions then restart onto it as above. Homebrew/npm, custom,
+  project-local and `npx` copies are never touched; reinstall with the official installer to get
+  automatic updates. Updates run quietly in the background. Turn them off with **update claude &
   codex** in settings.
 - **Switch notifications** — notices are always sent. Mute the app in macOS **System Settings > Notifications**.
 - **Add / remove seats** — official browser sign-in, plus a no-browser path for Codex (paste an

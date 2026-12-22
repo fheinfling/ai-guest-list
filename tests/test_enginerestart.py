@@ -664,3 +664,24 @@ def test_a_touched_cli_is_not_a_new_cli(tmp_path):
     replacement.write_bytes(b"new version bytes")
     os.replace(replacement, binary)
     assert er.binary_changed(before, er.binary_identity(str(binary)))
+
+
+@pytest.mark.parametrize('layout,version', [
+    ('.local/share/claude/versions/2.1.352', '2.1.352'),
+    ('.codex/packages/standalone/releases/0.179.0-aarch64-apple-darwin/bin/codex', '0.179.0'),
+    ('.codex/packages/standalone/releases/0.180.0-beta.2-x86_64-unknown-linux-musl/bin/codex', '0.180.0-beta.2'),
+    ('Caskroom/claude-code/2.1.352/claude', '2.1.352'),
+    ('Cellar/codex/0.179.0/bin/codex', '0.179.0'),
+])
+def test_official_and_user_updated_layouts_keep_restart_identity(tmp_path, layout, version):
+    from acctsw import enginerestart as er
+    binary = tmp_path / layout
+    binary.parent.mkdir(parents=True)
+    binary.write_text('old binary')
+    before = er.binary_identity(binary)
+    assert before.version == version
+    assert not er.binary_changed(before, er.binary_identity(binary))
+    replacement = tmp_path / 'replacement'
+    replacement.write_text('new binary bytes')
+    replacement.replace(binary)
+    assert er.binary_changed(before, er.binary_identity(binary))

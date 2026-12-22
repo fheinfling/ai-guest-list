@@ -1,7 +1,8 @@
-"""Quiet installer maintenance. All commands, path resolution and time are injectable.
+"""Quiet maintenance through the official Claude Code and Codex install scripts only.
 
-Only recognized layouts are managed; never invoke a CLI itself, guess its installer, or hold
-our store lock while running an installer. The six-hour reservation also covers failed checks.
+Only installs made by those scripts in their default home layouts are managed. Homebrew, npm
+and other installs are never touched. Commands, paths, home and time are injectable; no CLI is
+invoked and no store lock is held during installation. Failed checks also reserve six hours.
 """
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass
 from datetime import timedelta
@@ -22,84 +24,86 @@ CHECK_INTERVAL_S = 6 * 3600
 CHECK_TIMEOUT_S = 60
 UPGRADE_TIMEOUT_S = 15 * 60
 LEASE_S = UPGRADE_TIMEOUT_S + 60
-_PACKAGES = {'claude': '@anthropic-ai/claude-code', 'codex': '@openai/codex'}
-_BREW = re.compile(r'^(/opt/homebrew|/usr/local)/(Caskroom|Cellar)/([A-Za-z0-9][A-Za-z0-9@+_.-]*)/')
 _VERSION = re.compile(r'\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?')
+_OFFICIAL = {
+    'claude': ('https://downloads.claude.ai/claude-code-releases/',
+               'https://claude.ai/install.sh', '/bin/bash'),
+    'codex': ('https://releases.openai.com/codex/channels/latest',
+              'https://chatgpt.com/codex/install.sh', '/bin/sh'),
+}
+_CURL = ['/usr/bin/curl', '-fsSL', '--proto', '=https', '--tlsv1.2']
+_ENV_KEEP = frozenset({
+    'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+    'SSL_CERT_FILE', 'CURL_CA_BUNDLE', 'DO_NOT_TRACK',
+})
 
 
 class ToolUpdateError(Exception):
     pass
 
 
-def _package_root(tool, resolved):
-    # Only a GLOBAL npm install (<prefix>/lib/node_modules/<pkg>) is ours to upgrade; a project's
-    # node_modules or an npx cache is not, and `npm install -g` would update a different copy.
-    marker = '/lib/node_modules/' + _PACKAGES[tool]
-    before, sep, after = resolved.partition(marker + '/')
-    return Path(before + marker) if sep and before and '/node_modules/' not in before else None
+def _claude_channel(home):
+    """Claude Code's own release channel setting; the installer is told it explicitly.
+
+    Without an argument the script installs its own default channel, which need not be the one the
+    check compared against: a mismatch would reinstall every six hours without ever finishing.
+    """
+    try:
+        settings = json.loads((home / '.claude' / 'settings.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return 'latest'
+    channel = settings.get('autoUpdatesChannel') if isinstance(settings, dict) else None
+    return channel if channel in ('stable', 'latest') else 'latest'
 
 
-def _install_prefix(kind, resolved):
-    """The installation root whose own installer must run: never a different Homebrew or Node."""
-    if kind == 'npm':
-        for tool, package in _PACKAGES.items():
-            root = _package_root(tool, resolved)
-            if root is not None:
-                return str(root)[:-len('/lib/node_modules/' + package)]
+def _managed_path(tool, binary_path, *, realpath, home):
+    if tool not in _OFFICIAL or not binary_path:
         return None
-    for prefix in ('/opt/homebrew', '/usr/local'):
-        if resolved.startswith(prefix + '/'):
-            return prefix
-    return None
-
-
-def _installer(kind, resolved, *, which, realpath, exists):
-    name = 'npm' if kind == 'npm' else 'brew'
-    prefix = _install_prefix(kind, resolved)
-    if prefix is None:
-        raise ToolUpdateError('installer unavailable')
-    own = prefix + '/bin/' + name
-    if exists(own):
-        return own
-    found = which(name)
-    if found and str(realpath(found)).startswith(prefix + '/'):
-        return found
-    raise ToolUpdateError('installer unavailable')
-
-
-def install_method(tool, binary_path, *, realpath=os.path.realpath, listdir=os.listdir):
-    """Identify the installer from disk layout, without running any command."""
-    if tool not in _PACKAGES or not binary_path:
+    if Path(binary_path) != home / '.local' / 'bin' / tool:
         return None
-    resolved = str(realpath(binary_path))
-    match = _BREW.match(resolved)
-    if match:
-        return ('brew_cask' if match[2] == 'Caskroom' else 'brew_formula', match[3])
-    if _package_root(tool, resolved):
-        return 'npm', _PACKAGES[tool]
+    resolved = Path(realpath(binary_path))
+    root = (home / '.local/share/claude/versions' if tool == 'claude'
+            else home / '.codex/packages/standalone/releases')
+    try:
+        parts = resolved.relative_to(root).parts
+    except ValueError:
+        return None
+    if not parts or '..' in parts:
+        return None
     if tool == 'claude':
-        if re.search(r'/\.local/share/claude/versions/[^/]+$', resolved):
-            return 'native', None
-        # Some Claude casks copy a Mach-O into bin rather than linking into Caskroom.
-        for prefix in ('/opt/homebrew', '/usr/local'):
-            if resolved == prefix + '/bin/claude':
-                try:
-                    entries = listdir(prefix + '/Caskroom')
-                except OSError:
-                    return None
-                matches = [name for name in ('claude-code', 'claude-code@latest') if name in entries]
-                # Two installations at once are ambiguous: do not upgrade an arbitrary one.
-                return ('brew_cask', matches[0]) if len(matches) == 1 else None
-    return None
+        return resolved if len(parts) == 1 and _VERSION.fullmatch(parts[0]) else None
+    return resolved if len(parts) > 1 else None
+
+
+def install_method(tool, binary_path, *, realpath=os.path.realpath, home=None):
+    """Recognize the official installers' default entrypoint and resolved layout, without commands."""
+    home = Path.home() if home is None else Path(home)
+    return 'official' if _managed_path(tool, binary_path, realpath=realpath, home=home) else None
+
+
+def _release_version(release):
+    # Separate supported Rust targets before parsing prerelease/build identifiers. For other
+    # target names only the leading dotted version is unambiguous; metadata remains authoritative.
+    match = re.fullmatch(rf'({_VERSION.pattern})-(?:aarch64|x86_64)-[^/]+', release)
+    if match:
+        return match[1]
+    match = re.fullmatch(r'(\d+(?:\.\d+)+)-[^/]+', release)
+    return match[1] if match else None
 
 
 def path_version(resolved):
+    """Version hints for restart identity, including installs maintained outside this app."""
+    match = re.search(r'/packages/standalone/releases/([^/]+)/', str(resolved))
+    if match:
+        return _release_version(match[1])
     match = re.search(r'/(?:Caskroom|Cellar)/[^/]+/([^/]+)', str(resolved))
     version = match[1] if match else Path(resolved).name
     return version if _VERSION.fullmatch(version) else None
 
 
-def _npm_version_key(version):
+def _version_key(version):
     release, _, _build = version.partition('+')
     core, _, prerelease = release.partition('-')
     numbers = [int(n) for n in core.split('.')]
@@ -110,42 +114,38 @@ def _npm_version_key(version):
     return tuple(numbers), not bool(prerelease), pre
 
 
-def _brew_installed_version(resolved, method, listdir):
-    version = path_version(resolved)
-    if version or method[0] != 'brew_cask':
+def _installed_version(tool, resolved, home):
+    if tool == 'claude':
+        return resolved.name
+    root = home / '.codex/packages/standalone/releases'
+    release = root / resolved.relative_to(root).parts[0]
+    try:
+        metadata = json.loads((release / 'codex-package.json').read_text(encoding='utf-8'))
+        version = metadata.get('version') if isinstance(metadata, dict) else None
+    except (OSError, ValueError):
+        version = None
+    if isinstance(version, str) and _VERSION.fullmatch(version):
         return version
-    # A copied cask executable has no version in its realpath. Read just its version dirs.
-    prefix = next((p for p in ('/opt/homebrew', '/usr/local')
-                   if resolved.startswith(p + '/')), None)
-    if prefix:
-        try:
-            versions = [v for v in listdir(prefix + '/Caskroom/' + method[1]) if _VERSION.fullmatch(v)]
-        except OSError:
-            return None
-        return versions[0] if len(versions) == 1 else None
-    return None
+    version = _release_version(release.name)
+    if version is None:
+        raise ToolUpdateError('cannot read installed codex version')
+    return version
 
 
 @dataclass(frozen=True)
 class Checked:
-    installed: str | None
-    latest: str | None
-    method: tuple[str, str | None]
-    auto_updates: bool = False
+    installed: str
+    latest: str
+    method: str = 'official'
+    target: str | None = None  # the argument the official script gets (Claude's channel)
 
     @property
     def available(self):
-        if not self.latest or not self.installed:
-            return False
-        if self.method[0] == 'npm':
-            return _npm_version_key(self.latest) > _npm_version_key(self.installed)
-        # Brew has already decided this package is outdated.
-        return self.latest != self.installed
+        return _version_key(self.latest) > _version_key(self.installed)
 
 
 def _run_tree(argv, *, timeout, **kwargs):
-    """subprocess.run, but a timeout kills the installer's whole process group, not just its
-    first process: brew and npm start helpers that would otherwise keep installing."""
+    """subprocess.run, killing the installer's entire process group on timeout, including helpers."""
     with subprocess.Popen(argv, start_new_session=True, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, **{k: v for k, v in kwargs.items()
                                                      if k != 'capture_output'}) as proc:
@@ -161,94 +161,79 @@ def _run_tree(argv, *, timeout, **kwargs):
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
-def _run(argv, timeout, runner, ok=(0,)):
+def _environment(tool, home):
     env = procenv.harden_env()
     procenv.shed_seat_env(env)
-    env.pop('HOMEBREW_NO_INSTALL_CLEANUP', None)
-    # Unattended: never let brew reach a password helper (it uses `sudo -A` when one is set).
-    # Without one and without a terminal, a cask that needs sudo simply fails quietly.
-    env.pop('SUDO_ASKPASS', None)
-    env.update(HOMEBREW_NO_ENV_HINTS='1', NONINTERACTIVE='1')
+    env = {key: value for key, value in env.items() if key in _ENV_KEEP}
+    env.update(HOME=str(home), PATH=f'{home}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin')
+    if tool == 'codex':
+        env['CODEX_NON_INTERACTIVE'] = '1'
+    return env
+
+
+def _run(argv, timeout, runner, *, tool, home, cwd=None):
     result = runner(argv, capture_output=True, text=True, encoding='utf-8', errors='replace',
-                    timeout=timeout, stdin=subprocess.DEVNULL, env=env)
-    if result.returncode not in ok:
-        # Avoid persisting arbitrary installer output (which may contain environment secrets).
+                    timeout=timeout, stdin=subprocess.DEVNULL, env=_environment(tool, home), cwd=cwd)
+    if result.returncode != 0:
+        # Never persist arbitrary installer output, which may contain secrets.
         raise ToolUpdateError(f'{Path(argv[0]).name} exited with status {result.returncode}')
     return result.stdout
 
 
 def check(tool, *, binary_path=None, runner=_run_tree, which=context.which_tool,
-          realpath=os.path.realpath, listdir=os.listdir, exists=os.path.exists):
-    binary = binary_path or which(tool)
-    method = install_method(tool, binary, realpath=realpath, listdir=listdir)
-    if method is None or method[0] == 'native':
+          realpath=os.path.realpath, home=None):
+    home = Path.home() if home is None else Path(home)
+    binary = binary_path if binary_path is not None else which(tool)
+    resolved = _managed_path(tool, binary, realpath=realpath, home=home)
+    if resolved is None:
         return None
-    kind, package = method
-    resolved = str(realpath(binary))
-    installer = _installer(kind, resolved, which=which, realpath=realpath, exists=exists)
-    if kind == 'npm':
-        root = _package_root(tool, resolved)
-        try:
-            metadata = json.loads((root / 'package.json').read_text(encoding='utf-8'))
-            installed = metadata.get('version') if isinstance(metadata, dict) else None
-        except (OSError, ValueError) as exc:
-            raise ToolUpdateError('cannot read installed package version') from exc
-        latest = _run([installer, 'view', package, 'version'], CHECK_TIMEOUT_S, runner).strip()
-        if not isinstance(installed, str) or not _VERSION.fullmatch(installed) or not _VERSION.fullmatch(latest):
-            raise ToolUpdateError('invalid npm version data')
-        return Checked(installed, latest, method)
-    cask = kind == 'brew_cask'
-    flag = '--cask' if cask else '--formula'
-    raw = _run([installer, 'outdated', flag, *(['--greedy'] if cask else []),
-                '--json=v2', package], CHECK_TIMEOUT_S, runner,
-               ok=(0, 1))  # `brew outdated <name>` exits 1 exactly when <name> is outdated
+    installed = _installed_version(tool, resolved, home)
+    target = _claude_channel(home) if tool == 'claude' else None
+    url = _OFFICIAL[tool][0] + (target or '')
+    raw = _run([*_CURL, '--max-time', '30', url], CHECK_TIMEOUT_S, runner, tool=tool, home=home)
     try:
-        data = json.loads(raw)
+        if tool == 'claude':
+            latest = raw.strip()
+        else:
+            data = json.loads(raw)
+            tag = data.get('tag_name') if isinstance(data, dict) else None
+            latest = tag[len('rust-v'):] if isinstance(tag, str) and tag.startswith('rust-v') else ''
+        if not _VERSION.fullmatch(latest):
+            raise ValueError('invalid version')
     except (ValueError, TypeError) as exc:
-        raise ToolUpdateError('invalid brew JSON') from exc
-    rows = data.get('casks' if cask else 'formulae') if isinstance(data, dict) else None
-    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-        raise ToolUpdateError('invalid brew outdated data')
-    if not rows:
-        version = _brew_installed_version(resolved, method, listdir)
-        return Checked(version, version, method)
-    matches = [row for row in rows if row.get('name') == package]
-    if len(matches) != 1 or len(rows) != 1:
-        raise ToolUpdateError('unexpected brew package')
-    row = matches[0]
-    installed = row.get('installed_versions')
-    latest = row.get('current_version')
-    if (not isinstance(installed, list) or not installed
-            or any(not isinstance(v, str) or not v.strip() for v in installed)
-            or not isinstance(latest, str) or not latest.strip()
-            or not isinstance(row.get('auto_updates', False), bool)):
-        raise ToolUpdateError('invalid brew version data')
-    current = path_version(resolved)
-    current = current if current in installed else installed[-1]
-    return Checked(current, latest, method, row.get('auto_updates', False))
+        raise ToolUpdateError(f'invalid {tool} latest version data') from exc
+    return Checked(installed, latest, target=target)
 
 
 def upgrade(tool, *, checked=None, binary_path=None, runner=_run_tree,
-            which=context.which_tool, realpath=os.path.realpath, listdir=os.listdir,
-            exists=os.path.exists):
-    binary = binary_path or which(tool)
-    method = install_method(tool, binary, realpath=realpath, listdir=listdir)
-    if method is None or method[0] == 'native':
+            which=context.which_tool, realpath=os.path.realpath, home=None):
+    home = Path.home() if home is None else Path(home)
+    binary = binary_path if binary_path is not None else which(tool)
+    resolved = _managed_path(tool, binary, realpath=realpath, home=home)
+    if resolved is None:
         return False
-    if checked is not None and checked.method != method:
+    if checked is None:
+        checked = check(tool, binary_path=binary, runner=runner, which=which,
+                        realpath=realpath, home=home)
+    if checked.method != 'official':
         raise ToolUpdateError('installer changed since check')
-    kind, package = method
-    resolved = str(realpath(binary))
-    installer = _installer(kind, resolved, which=which, realpath=realpath, exists=exists)
-    if kind == 'npm':
-        argv = [installer, 'install', '-g', '--prefix', _install_prefix(kind, resolved),
-                package + '@latest']
-    else:
-        greedy = ['--greedy'] if kind == 'brew_cask' and checked and checked.auto_updates else []
-        argv = [installer, 'upgrade', '--cask' if kind == 'brew_cask' else '--formula', *greedy, package]
-    _run(argv, UPGRADE_TIMEOUT_S, runner)
+    installed = _installed_version(tool, resolved, home)
+    if _version_key(checked.latest) <= _version_key(installed):
+        return False
+    _, url, interpreter = _OFFICIAL[tool]
+    # TemporaryDirectory uses mkdtemp (0700). Only a completed download can reach the interpreter.
+    with tempfile.TemporaryDirectory(prefix='acctsw-tool-') as tmp:
+        script = str(Path(tmp) / 'install.sh')
+        _run([*_CURL, '--max-time', '120', '-o', script, url], 120, runner,
+             tool=tool, home=home, cwd=tmp)
+        target = checked.target or (_claude_channel(home) if tool == 'claude' else None)
+        _run([interpreter, script, *([target] if target else [])],
+             UPGRADE_TIMEOUT_S, runner, tool=tool, home=home, cwd=tmp)
+        resolved = _managed_path(tool, binary, realpath=realpath, home=home)
+        installed = _installed_version(tool, resolved, home) if resolved is not None else 'unknown'
+        if installed != checked.latest:
+            raise ToolUpdateError(f'installer finished but {tool} is still {installed}')
     return True
-
 
 
 def installation_in_progress(data, tool, *, clock=now):
@@ -279,9 +264,9 @@ def _record(state, tool):
         records[tool] = {}
     return records[tool]
 
+
 def run_updates(ctx, *, runner=_run_tree, clock=now, which=context.which_tool,
-                realpath=os.path.realpath, listdir=os.listdir, notify=None,
-                exists=os.path.exists):
+                realpath=os.path.realpath, home=None, notify=None):
     """Reserve under the store lock, then check/install outside it. Failures stay in state only."""
     for tool in ('claude', 'codex'):
         at = clock()
@@ -303,10 +288,10 @@ def run_updates(ctx, *, runner=_run_tree, clock=now, which=context.which_tool,
         upgraded = False
         try:
             binary = which(tool)
-            method = install_method(tool, binary, realpath=realpath, listdir=listdir)
-            record.update(method=method[0] if method else None)
+            method = install_method(tool, binary, realpath=realpath, home=home)
+            record.update(method=method)
             found = check(tool, binary_path=binary, runner=runner, which=which,
-                          realpath=realpath, listdir=listdir, exists=exists) if binary else None
+                          realpath=realpath, home=home) if binary else None
             if found:
                 record.update(installed=found.installed, latest=found.latest)
                 if found.available:
@@ -321,8 +306,7 @@ def run_updates(ctx, *, runner=_run_tree, clock=now, which=context.which_tool,
                             fresh.save()
                     if enabled:
                         upgraded = upgrade(tool, checked=found, binary_path=binary, runner=runner,
-                                           which=which, realpath=realpath, listdir=listdir,
-                                           exists=exists)
+                                           which=which, realpath=realpath, home=home)
                         if upgraded:
                             record.update(installed=found.latest, updated_at=iso(clock()))
         except Exception as exc:
