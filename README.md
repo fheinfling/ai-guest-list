@@ -46,9 +46,11 @@
   fallback once every subscription seat of that tool is resting, or pinned to one terminal on purpose, e.g. a specific model or
   Langdock's EU route (`cx --key <seat>`). Paid use is off by default, asks before it starts and one
   switch stops it. It does not cap your spend.
-- **Claude Code and Codex stay up to date.** Every six hours the app updates each CLI through the
-  installer it came from (Homebrew or a global npm install), and idle sessions restart onto the new
-  version, resuming the conversation. Turn it off with **update claude & codex** in settings.
+- **Claude Code and Codex stay up to date.** For CLIs installed with the official installers
+  (`curl -fsSL https://claude.ai/install.sh | bash` and
+  `curl -fsSL https://chatgpt.com/codex/install.sh | sh`), the app runs those installers when a newer
+  version is out; idle sessions restart onto it. Homebrew/npm installs are left to you.
+  Turn it off with **update claude & codex** in settings.
 - **Token usage history.** Tokens per model and seat by week or month, read only from the Claude
   Code and Codex logs on your Mac. One-click CSV export.
 - **Your tools stay stock.** `codex`, `claude` and the desktop apps are never modified, credentials
